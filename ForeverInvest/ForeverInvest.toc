@@ -1,0 +1,13 @@
+## Interface: 16001, 11507, 110007
+## Title: ForeverInvest
+## Notes: Exclusively tracks and graphs your WoW Forever investments using Auctionator price scans.
+## Author: ForeverInvest
+## Version: 1.0.0
+## OptionalDeps: Auctionator
+## SavedVariables: ForeverInvestDB
+
+Core.lua
+Tracker.lua
+GuildSync.lua
+Graph.lua
+UI.lua
