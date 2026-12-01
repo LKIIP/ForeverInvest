@@ -4,7 +4,7 @@ local _, ns = ...
 -- Stutter-Free On-Request Guild AH Scan Sync
 -- Protocol prefix: "FInvSync" (shared with ForeverInvestSync companion addon)
 --   1. Requester -> GUILD:   "P:<reqID>:<minScanTime>"
---   2. Responders -> WHISPER: "O:<reqID>:<localScanTime>"  (skipped if in combat)
+--   2. Responders -> GUILD/WHISPER: "O:<reqID>:<localScanTime>" (skipped if in combat)
 --   3. Requester -> WHISPER (best responder only): "Q:<reqID>:<id1,id2,...>"
 --   4. Responder -> WHISPER: "R:<reqID>:<scanTime>:<id1=price1,id2=price2,...>"
 --------------------------------------------------------------------------------
@@ -12,18 +12,22 @@ local _, ns = ...
 local PREFIX = "FInvSync"
 local MAX_PAYLOAD = 215
 local CHUNK_DELAY = 0.15
-local PING_WINDOW = 1.2
-local SYNC_COOLDOWN = 15
+local PING_WINDOW = 1.5
+local SYNC_COOLDOWN = 10
 
 local lastRequestAt = 0
 local reqCounter = 0
-local activeReq = nil -- { id, startedAt, bestSender, bestTime, receivedCount, senderName, debounceTimer }
+local activeReq = nil
+
+local function NowServerTime()
+    return (GetServerTime and GetServerTime()) or time()
+end
 
 local function SendAddonMsg(channel, msg, target)
     if C_ChatInfo and C_ChatInfo.SendAddonMessage then
-        C_ChatInfo.SendAddonMessage(PREFIX, msg, channel, target)
+        return C_ChatInfo.SendAddonMessage(PREFIX, msg, channel, target)
     elseif SendAddonMessage then
-        SendAddonMessage(PREFIX, msg, channel, target)
+        return SendAddonMessage(PREFIX, msg, channel, target)
     end
 end
 
@@ -39,7 +43,9 @@ local function IsSamePlayer(sender)
 end
 
 local function GetLocalScanTime()
-    return (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    local tracked = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    local aucLast = (type(AUCTIONATOR_LAST_SCAN_TIME) == "number" and AUCTIONATOR_LAST_SCAN_TIME) or 0
+    return math.max(tracked, aucLast)
 end
 
 local function SendChunked(channel, target, header, items)
@@ -77,7 +83,7 @@ end
 -- Responder Side (answering guildmates' requests)
 --------------------------------------------------------------------------------
 
-local function HandlePing(sender, reqID, minScanTime)
+local function HandlePing(sender, reqID)
     if InCombatLockdown and InCombatLockdown() then
         return
     end
@@ -88,11 +94,10 @@ local function HandlePing(sender, reqID, minScanTime)
         return
     end
 
+    -- Always answer with our best known scan time (even 0 if Auctionator has data from before install)
+    -- so the requester can pick the freshest responder without clock-skew or missing-timestamp failures.
     local localScan = GetLocalScanTime()
-    minScanTime = tonumber(minScanTime) or 0
-    if localScan > minScanTime then
-        SendAddonMsg("WHISPER", string.format("O:%s:%d", reqID, localScan), sender)
-    end
+    SendAddonMsg("WHISPER", string.format("O:%s:%d", reqID, localScan), sender)
 end
 
 local function HandleQuery(sender, reqID, idListStr)
@@ -121,7 +126,11 @@ local function HandleQuery(sender, reqID, idListStr)
         return
     end
 
-    local header = string.format("R:%s:%d:", reqID, GetLocalScanTime())
+    local scanTs = GetLocalScanTime()
+    if scanTs <= 0 then
+        scanTs = NowServerTime()
+    end
+    local header = string.format("R:%s:%d:", reqID, scanTs)
     SendChunked("WHISPER", sender, header, pairsOut)
 end
 
@@ -135,7 +144,7 @@ local function ScheduleDebouncedFinish(req)
     end
     req.debounceTimer = C_Timer.NewTimer(0.6, function()
         if activeReq ~= req then return end
-        ns.RecordPortfolioSnapshot(time())
+        ns.RecordPortfolioSnapshot(NowServerTime())
         ns.NotifyDataChanged()
         print(string.format(
             "|cff4fd1c5[ForeverInvest]|r Guild sync complete: updated %d item(s) from %s.",
@@ -151,7 +160,8 @@ local function HandlePong(sender, reqID, responderScanTime)
         return
     end
     local ts = tonumber(responderScanTime) or 0
-    if ts > (activeReq.bestTime or 0) then
+    activeReq.responderCount = activeReq.responderCount + 1
+    if not activeReq.bestSender or ts > (activeReq.bestTime or -1) then
         activeReq.bestTime = ts
         activeReq.bestSender = sender
     end
@@ -161,7 +171,10 @@ local function HandleReply(sender, reqID, scanTimeStr, payload)
     if not activeReq or activeReq.id ~= reqID then
         return
     end
-    local scanTime = tonumber(scanTimeStr) or time()
+    local scanTime = tonumber(scanTimeStr) or NowServerTime()
+    if scanTime <= 0 then
+        scanTime = NowServerTime()
+    end
     local updated = 0
 
     for idStr, priceStr in string.gmatch(payload or "", "(%d+)=(%d+)") do
@@ -211,7 +224,8 @@ function ns.RequestGuildSync()
         id = reqID,
         dispatched = false,
         bestSender = nil,
-        bestTime = localScan,
+        bestTime = -1,
+        responderCount = 0,
         receivedCount = 0,
         senderName = nil,
         debounceTimer = nil,
@@ -227,19 +241,28 @@ function ns.RequestGuildSync()
         req.dispatched = true
 
         if not req.bestSender then
-            print("|cff4fd1c5[ForeverInvest]|r No online guildmate had a newer Auctionator scan.")
+            print("|cff4fd1c5[ForeverInvest]|r No online guildmates with ForeverInvest / ForeverInvestSync responded.")
             activeReq = nil
             return
         end
 
+        print(string.format(
+            "|cff4fd1c5[ForeverInvest]|r Found %d guild responder(s); pulling prices from %s...",
+            req.responderCount,
+            NormalizeShortName(req.bestSender)
+        ))
+
         local header = string.format("Q:%s:", reqID)
         SendChunked("WHISPER", req.bestSender, header, itemIDs)
 
-        -- Safety timeout if responder goes offline mid-transfer
-        C_Timer.After(15, function()
+        -- Safety timeout if responder has none of your tracked items or goes offline
+        C_Timer.After(10, function()
             if activeReq == req then
                 if req.receivedCount == 0 then
-                    print("|cff4fd1c5[ForeverInvest]|r Guild sync timed out with no prices received.")
+                    print(string.format(
+                        "|cff4fd1c5[ForeverInvest]|r %s had no newer prices for your tracked items.",
+                        NormalizeShortName(req.bestSender)
+                    ))
                 end
                 activeReq = nil
             end
@@ -269,9 +292,9 @@ function ns.InitGuildSync()
 
         local msgType = message:sub(1, 2)
         if msgType == "P:" then
-            local reqID, minScan = message:match("^P:([^:]+):(%d+)$")
+            local reqID = message:match("^P:([^:]+):")
             if reqID then
-                HandlePing(sender, reqID, minScan)
+                HandlePing(sender, reqID)
             end
         elseif msgType == "O:" then
             local reqID, scanTime = message:match("^O:([^:]+):(%d+)$")

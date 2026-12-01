@@ -14,6 +14,10 @@ local CHUNK_DELAY = 0.15
 
 local auctionatorHooked = false
 
+local function NowServerTime()
+    return (GetServerTime and GetServerTime()) or time()
+end
+
 local function IsFullAddonLoaded()
     if C_AddOns and C_AddOns.IsAddOnLoaded then
         return C_AddOns.IsAddOnLoaded("ForeverInvest")
@@ -41,11 +45,17 @@ local function GetAuctionatorPrice(itemID)
     return nil
 end
 
+local function GetLocalScanTime()
+    local tracked = (ForeverInvestSyncDB and ForeverInvestSyncDB.lastScanTime) or 0
+    local aucLast = (type(AUCTIONATOR_LAST_SCAN_TIME) == "number" and AUCTIONATOR_LAST_SCAN_TIME) or 0
+    return math.max(tracked, aucLast)
+end
+
 local function SendAddonMsg(channel, msg, target)
     if C_ChatInfo and C_ChatInfo.SendAddonMessage then
-        C_ChatInfo.SendAddonMessage(PREFIX, msg, channel, target)
+        return C_ChatInfo.SendAddonMessage(PREFIX, msg, channel, target)
     elseif SendAddonMessage then
-        SendAddonMessage(PREFIX, msg, channel, target)
+        return SendAddonMessage(PREFIX, msg, channel, target)
     end
 end
 
@@ -108,7 +118,7 @@ local function TryHookAuctionator()
         and type(Auctionator.API.v1.RegisterForDBUpdate) == "function" then
         local ok = pcall(Auctionator.API.v1.RegisterForDBUpdate, CALLER_ID, function()
             if ForeverInvestSyncDB then
-                ForeverInvestSyncDB.lastScanTime = time()
+                ForeverInvestSyncDB.lastScanTime = NowServerTime()
             end
         end)
         if ok then
@@ -148,9 +158,9 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, _, arg4)
 
         local msgType = message:sub(1, 2)
         if msgType == "P:" then
-            local reqID, minScanStr = message:match("^P:([^:]+):(%d+)$")
-            local localScan = (ForeverInvestSyncDB and ForeverInvestSyncDB.lastScanTime) or 0
-            if reqID and localScan > (tonumber(minScanStr) or 0) then
+            local reqID = message:match("^P:([^:]+):")
+            if reqID then
+                local localScan = GetLocalScanTime()
                 SendAddonMsg("WHISPER", string.format("O:%s:%d", reqID, localScan), sender)
             end
         elseif msgType == "Q:" then
@@ -169,8 +179,11 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, _, arg4)
             end
 
             if #pairsOut > 0 then
-                local localScan = (ForeverInvestSyncDB and ForeverInvestSyncDB.lastScanTime) or time()
-                local header = string.format("R:%s:%d:", reqID, localScan)
+                local scanTs = GetLocalScanTime()
+                if scanTs <= 0 then
+                    scanTs = NowServerTime()
+                end
+                local header = string.format("R:%s:%d:", reqID, scanTs)
                 SendChunked(sender, header, pairsOut)
             end
         end
@@ -188,9 +201,14 @@ SlashCmdList["FOREVERINVESTSYNC"] = function(msg)
         print("|cff4fd1c5[ForeverInvestSync]|r Guild sync responder |cfff05c5cdisabled|r.")
     else
         local state = (ForeverInvestSyncDB and ForeverInvestSyncDB.enabled ~= false) and "|cff3ddc84ON|r" or "|cfff05c5cOFF|r"
-        local scanStr = (ForeverInvestSyncDB and ForeverInvestSyncDB.lastScanTime and ForeverInvestSyncDB.lastScanTime > 0)
-            and date("%Y-%m-%d %H:%M", ForeverInvestSyncDB.lastScanTime)
-            or "None recorded yet"
-        print(string.format("|cff4fd1c5[ForeverInvestSync]|r Status: %s | Last AH scan: %s (use '/fisync on' or '/fisync off')", state, scanStr))
+        local aucState = IsAuctionatorAvailable() and "|cff3ddc84Connected|r" or "|cfff05c5cNot Found|r"
+        local localScan = GetLocalScanTime()
+        local scanStr = localScan > 0 and date("%Y-%m-%d %H:%M", localScan) or "Using existing Auctionator DB"
+        print(string.format(
+            "|cff4fd1c5[ForeverInvestSync]|r Status: %s | Auctionator: %s | Last scan: %s (use '/fisync on' or '/fisync off')",
+            state,
+            aucState,
+            scanStr
+        ))
     end
 end

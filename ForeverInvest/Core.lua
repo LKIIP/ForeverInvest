@@ -811,7 +811,7 @@ local function TryHookAuctionator()
         and type(Auctionator.API.v1.RegisterForDBUpdate) == "function" then
         local ok = pcall(Auctionator.API.v1.RegisterForDBUpdate, ADDON_CALLER_ID, function()
             if ForeverInvestDB then
-                ForeverInvestDB.lastScanTime = time()
+                ForeverInvestDB.lastScanTime = (GetServerTime and GetServerTime()) or time()
             end
             ns.RefreshAllPrices()
         end)
