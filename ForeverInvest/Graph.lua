@@ -1,14 +1,31 @@
 local _, ns = ...
 
 --------------------------------------------------------------------------------
--- Lightweight Native Line Graph Widget (Zero External Libraries)
--- Draws market value history against a Purchase Price / Cost Basis baseline.
+-- Classic Stock-Style Graph Widget (Zero External Libraries, Strictly Pooled)
+-- Features:
+--   - Shaded area fill beneath the price curve (green in profit / red at loss)
+--   - Crisp 1.8px stock line + subtle vertical & horizontal gridlines
+--   - Small 4x4 scan-point pips (with generous 12x12 hover hitboxes)
+--   - Snap-to-scan vertical + horizontal hover crosshair & live P&L tooltip
+--   - Dashed orange break-even baseline + right-edge latest price pill
 --------------------------------------------------------------------------------
 
 local GRAPH_PADDING_LEFT = 62
-local GRAPH_PADDING_RIGHT = 18
+local GRAPH_PADDING_RIGHT = 52
 local GRAPH_PADDING_TOP = 24
 local GRAPH_PADDING_BOTTOM = 28
+local AREA_SLICE_COUNT = 64
+
+local function ApplyVerticalAreaFade(tex, r, g, b)
+    if tex.SetGradient and CreateColor then
+        local ok = pcall(function()
+            tex:SetColorTexture(1, 1, 1, 1)
+            tex:SetGradient("VERTICAL", CreateColor(r, g, b, 0.02), CreateColor(r, g, b, 0.22))
+        end)
+        if ok then return end
+    end
+    tex:SetColorTexture(r, g, b, 0.12)
+end
 
 function ns.CreateGraphWidget(parent)
     local graph = CreateFrame("Frame", nil, parent, "BackdropTemplate")
@@ -17,11 +34,13 @@ function ns.CreateGraphWidget(parent)
         edgeFile = "Interface\\Buttons\\WHITE8x8",
         edgeSize = 1,
     })
-    graph:SetBackdropColor(0.07, 0.08, 0.11, 0.95)
-    graph:SetBackdropBorderColor(0.22, 0.25, 0.32, 1)
+    graph:SetBackdropColor(0.06, 0.07, 0.10, 0.96)
+    graph:SetBackdropBorderColor(0.20, 0.23, 0.30, 1)
 
     graph.lines = {}
+    graph.areaSlices = {}
     graph.gridLines = {}
+    graph.vGridLines = {}
     graph.yLabels = {}
     graph.xLabels = {}
     graph.dots = {}
@@ -31,74 +50,132 @@ function ns.CreateGraphWidget(parent)
     graph.emptyText = graph:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     graph.emptyText:SetPoint("CENTER", graph, "CENTER", 0, 0)
     graph.emptyText:SetTextColor(0.6, 0.65, 0.72)
-    graph.emptyText:SetText("No price history yet.\nRun an Auctionator full scan or add an investment.")
+    graph.emptyText:SetText("No price history yet.\nRun an Auctionator scan or add an investment.")
 
     -- Legend (top-right)
     graph.legendMarket = graph:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -14, -7)
-    graph.legendMarket:SetText("|cff4fd1c5-- Market Value|r   |cffffb84d-- Purchase Price|r")
+    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -12, -7)
+    graph.legendMarket:SetText("|cff4fd1c5-- Market|r   |cffffb84d-- Break-Even|r   |cff9fb4cc· Scan|r")
 
     -- Title (top-left)
     graph.titleText = graph:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     graph.titleText:SetPoint("TOPLEFT", graph, "TOPLEFT", 12, -7)
-    graph.titleText:SetTextColor(0.85, 0.88, 0.94)
+    graph.titleText:SetTextColor(0.86, 0.89, 0.95)
 
-    -- Create 5 horizontal grid lines + Y-axis labels
+    -- 5 horizontal grid lines + Y-axis labels
     for i = 1, 5 do
         local gl = graph:CreateLine(nil, "BACKGROUND")
         gl:SetThickness(1)
-        gl:SetColorTexture(0.18, 0.21, 0.27, 0.6)
+        gl:SetColorTexture(0.16, 0.19, 0.25, 0.55)
         graph.gridLines[i] = gl
 
         local lbl = graph:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         lbl:SetJustifyH("RIGHT")
-        lbl:SetTextColor(0.62, 0.67, 0.75)
+        lbl:SetTextColor(0.58, 0.63, 0.72)
         graph.yLabels[i] = lbl
     end
 
-    -- Create 4 X-axis date labels
+    -- 4 vertical grid lines + X-axis date labels
     for i = 1, 4 do
+        local vgl = graph:CreateLine(nil, "BACKGROUND")
+        vgl:SetThickness(1)
+        vgl:SetColorTexture(0.14, 0.17, 0.22, 0.45)
+        vgl:Hide()
+        graph.vGridLines[i] = vgl
+
         local lbl = graph:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         lbl:SetJustifyH("CENTER")
-        lbl:SetTextColor(0.62, 0.67, 0.75)
+        lbl:SetTextColor(0.58, 0.63, 0.72)
         graph.xLabels[i] = lbl
     end
 
-    -- Dashed reference line (Purchase Price / Cost Basis)
-    for i = 1, 24 do
+    -- Pooled shaded area slices under the stock curve
+    for i = 1, AREA_SLICE_COUNT do
+        local slice = graph:CreateTexture(nil, "BORDER")
+        slice:Hide()
+        graph.areaSlices[i] = slice
+    end
+
+    -- Dashed break-even reference line
+    for i = 1, 26 do
         local seg = graph:CreateLine(nil, "ARTWORK")
-        seg:SetThickness(1.5)
-        seg:SetColorTexture(1.0, 0.72, 0.30, 0.85)
+        seg:SetThickness(1.2)
+        seg:SetColorTexture(1.0, 0.72, 0.30, 0.80)
         seg:Hide()
         graph.refLineSegments[i] = seg
     end
 
+    -- Hover crosshair (vertical + horizontal hairlines)
+    graph.crossV = graph:CreateLine(nil, "ARTWORK")
+    graph.crossV:SetThickness(1)
+    graph.crossV:SetColorTexture(0.75, 0.82, 0.92, 0.35)
+    graph.crossV:Hide()
+
+    graph.crossH = graph:CreateLine(nil, "ARTWORK")
+    graph.crossH:SetThickness(1)
+    graph.crossH:SetColorTexture(0.75, 0.82, 0.92, 0.28)
+    graph.crossH:Hide()
+
+    -- Right-edge latest price pill
+    graph.latestTag = CreateFrame("Frame", nil, graph, "BackdropTemplate")
+    graph.latestTag:SetSize(46, 16)
+    graph.latestTag:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8x8",
+        edgeFile = "Interface\\Buttons\\WHITE8x8",
+        edgeSize = 1,
+    })
+    graph.latestTag.text = graph.latestTag:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    graph.latestTag.text:SetPoint("CENTER")
+    graph.latestTag:Hide()
+
     local function AcquireLine(index)
         if not graph.lines[index] then
             local line = graph:CreateLine(nil, "OVERLAY")
-            line:SetThickness(2.2)
+            line:SetThickness(1.8)
             graph.lines[index] = line
         end
         return graph.lines[index]
     end
 
-    local function AcquireDot(index)
+    local function AcquireScanPip(index)
         if not graph.dots[index] then
+            -- Generous 12x12 invisible hover target with a small crisp 4x4 scan indicator inside
             local dot = CreateFrame("Button", nil, graph)
-            dot:SetSize(8, 8)
-            local tex = dot:CreateTexture(nil, "OVERLAY")
-            tex:SetAllPoints()
-            tex:SetColorTexture(1, 1, 1, 1)
-            dot.tex = tex
+            dot:SetSize(12, 12)
+
+            local ring = dot:CreateTexture(nil, "ARTWORK")
+            ring:SetSize(7, 7)
+            ring:SetPoint("CENTER")
+            ring:SetColorTexture(1, 1, 1, 0.9)
+            ring:Hide()
+            dot.ring = ring
+
+            local pip = dot:CreateTexture(nil, "OVERLAY")
+            pip:SetSize(4, 4)
+            pip:SetPoint("CENTER")
+            pip:SetColorTexture(1, 1, 1, 1)
+            dot.tex = pip
 
             dot:SetScript("OnEnter", function(self)
                 if not self.pointData then
                     return
                 end
+                self.ring:Show()
+                self.tex:SetSize(5, 5)
+
+                local d = self.pointData
+                if d.plotBottom and d.plotTop and d.plotLeft and d.plotRight then
+                    graph.crossV:SetStartPoint("BOTTOMLEFT", d.sx, d.plotBottom)
+                    graph.crossV:SetEndPoint("BOTTOMLEFT", d.sx, d.plotTop)
+                    graph.crossV:Show()
+                    graph.crossH:SetStartPoint("BOTTOMLEFT", d.plotLeft, d.sy)
+                    graph.crossH:SetEndPoint("BOTTOMLEFT", d.plotRight, d.sy)
+                    graph.crossH:Show()
+                end
+
                 GameTooltip:SetOwner(self, "ANCHOR_TOP")
                 GameTooltip:ClearLines()
-                local d = self.pointData
-                GameTooltip:AddLine(date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
+                GameTooltip:AddLine("Scan: " .. date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
                 GameTooltip:AddDoubleLine("Market:", ns.FormatMoney(d.value), 0.75, 0.8, 0.88, 1, 1, 1)
                 if d.refPrice and d.refPrice > 0 then
                     local baseCost = d.purchaseBase or d.refPrice
@@ -116,14 +193,18 @@ function ns.CreateGraphWidget(parent)
                     local color = diff >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
                     GameTooltip:AddDoubleLine(
                         "Net Profit:",
-                        string.format("%s (%.1f%%)", ns.FormatMoney(diff, true), pct),
+                        string.format("%s (%+.1f%%)", ns.FormatMoney(diff, true), pct),
                         0.75, 0.8, 0.88,
                         color[1], color[2], color[3]
                     )
                 end
                 GameTooltip:Show()
             end)
-            dot:SetScript("OnLeave", function()
+            dot:SetScript("OnLeave", function(self)
+                self.ring:Hide()
+                self.tex:SetSize(4, 4)
+                graph.crossV:Hide()
+                graph.crossH:Hide()
                 GameTooltip:Hide()
             end)
 
@@ -134,14 +215,19 @@ function ns.CreateGraphWidget(parent)
 
     function graph:Clear()
         for _, l in ipairs(self.lines) do l:Hide() end
+        for _, s in ipairs(self.areaSlices) do s:Hide() end
         for _, d in ipairs(self.dots) do d:Hide() end
         for _, s in ipairs(self.refLineSegments) do s:Hide() end
         for _, gl in ipairs(self.gridLines) do gl:Hide() end
+        for _, vgl in ipairs(self.vGridLines) do vgl:Hide() end
         for _, yl in ipairs(self.yLabels) do yl:Hide() end
         for _, xl in ipairs(self.xLabels) do xl:Hide() end
+        self.crossV:Hide()
+        self.crossH:Hide()
+        self.latestTag:Hide()
     end
 
-    --- Renders a series of { t = timestamp, value = copper } points with an optional reference price line and fee metadata.
+    --- Renders a classic stock chart of { t = timestamp, value = copper } scan points.
     function graph:SetData(title, points, refPrice, meta)
         self:Clear()
         self.titleText:SetText(title or "")
@@ -155,14 +241,18 @@ function ns.CreateGraphWidget(parent)
 
         local width = self:GetWidth()
         local height = self:GetHeight()
-        if width < 100 or height < 80 then
+        if width < 120 or height < 80 then
             return
         end
 
-        local plotW = width - GRAPH_PADDING_LEFT - GRAPH_PADDING_RIGHT
-        local plotH = height - GRAPH_PADDING_TOP - GRAPH_PADDING_BOTTOM
+        local plotLeft = GRAPH_PADDING_LEFT
+        local plotRight = width - GRAPH_PADDING_RIGHT
+        local plotBottom = GRAPH_PADDING_BOTTOM
+        local plotTop = height - GRAPH_PADDING_TOP
+        local plotW = plotRight - plotLeft
+        local plotH = plotTop - plotBottom
 
-        -- Determine Y bounds (include refPrice so purchase line is always visible)
+        -- Determine Y bounds (include refPrice so break-even baseline is always visible)
         local minY = math.huge
         local maxY = -math.huge
         for _, p in ipairs(points) do
@@ -186,33 +276,33 @@ function ns.CreateGraphWidget(parent)
 
         local ySpan = math.max(1, maxY - minY)
 
-        -- Draw horizontal grid + Y labels
+        -- Horizontal grid + Y labels
         for i = 1, 5 do
             local frac = (i - 1) / 4
-            local yOff = GRAPH_PADDING_BOTTOM + frac * plotH
+            local yOff = plotBottom + frac * plotH
             local val = minY + frac * ySpan
 
             local gl = self.gridLines[i]
-            gl:SetStartPoint("BOTTOMLEFT", GRAPH_PADDING_LEFT, yOff)
-            gl:SetEndPoint("BOTTOMLEFT", GRAPH_PADDING_LEFT + plotW, yOff)
+            gl:SetStartPoint("BOTTOMLEFT", plotLeft, yOff)
+            gl:SetEndPoint("BOTTOMLEFT", plotRight, yOff)
             gl:Show()
 
             local yl = self.yLabels[i]
             yl:ClearAllPoints()
-            yl:SetPoint("RIGHT", self, "BOTTOMLEFT", GRAPH_PADDING_LEFT - 6, yOff)
+            yl:SetPoint("RIGHT", self, "BOTTOMLEFT", plotLeft - 6, yOff)
             yl:SetText(ns.FormatMoneyShort(val))
             yl:Show()
         end
 
-        -- Draw dashed Purchase Price reference line
+        -- Dashed break-even reference line
         if refPrice and refPrice > 0 then
             local refFrac = (refPrice - minY) / ySpan
-            local refY = GRAPH_PADDING_BOTTOM + refFrac * plotH
+            local refY = plotBottom + refFrac * plotH
             local segCount = #self.refLineSegments
             local step = plotW / segCount
             for i = 1, segCount do
-                local x1 = GRAPH_PADDING_LEFT + (i - 1) * step
-                local x2 = math.min(GRAPH_PADDING_LEFT + plotW, x1 + step * 0.55)
+                local x1 = plotLeft + (i - 1) * step
+                local x2 = math.min(plotRight, x1 + step * 0.52)
                 local seg = self.refLineSegments[i]
                 seg:SetStartPoint("BOTTOMLEFT", x1, refY)
                 seg:SetEndPoint("BOTTOMLEFT", x2, refY)
@@ -220,7 +310,7 @@ function ns.CreateGraphWidget(parent)
             end
         end
 
-        -- Compute screen coordinates for each point
+        -- Compute screen coordinates for each scan point
         local coords = {}
         local n = #points
         local tMin = points[1].t
@@ -238,25 +328,56 @@ function ns.CreateGraphWidget(parent)
             end
             local yFrac = (p.value - minY) / ySpan
             coords[i] = {
-                x = GRAPH_PADDING_LEFT + xFrac * plotW,
-                y = GRAPH_PADDING_BOTTOM + yFrac * plotH,
+                x = plotLeft + xFrac * plotW,
+                y = plotBottom + yFrac * plotH,
                 t = p.t,
                 value = p.value,
             }
         end
 
-        -- Line color: green if latest >= refPrice, red if below, teal if no refPrice
+        -- Stock line color: emerald green if latest >= break-even, crimson red if below, teal if neutral
         local latestVal = points[n].value
-        local r, g, b = 0.31, 0.82, 0.77 -- teal
+        local r, g, b = 0.31, 0.82, 0.77
         if refPrice and refPrice > 0 then
             if latestVal >= refPrice then
-                r, g, b = 0.24, 0.86, 0.52 -- green
+                r, g, b = 0.22, 0.86, 0.52
             else
-                r, g, b = 0.94, 0.36, 0.36 -- red
+                r, g, b = 0.94, 0.35, 0.35
             end
         end
 
-        -- Draw connecting segments
+        -- Draw subtle shaded area fill under the stock curve (interpolated across pooled slices)
+        if n >= 2 then
+            local xStart = coords[1].x
+            local xEnd = coords[n].x
+            local spanX = xEnd - xStart
+            if spanX > 2 then
+                local sliceW = spanX / AREA_SLICE_COUNT
+                local segIdx = 1
+                for s = 1, AREA_SLICE_COUNT do
+                    local cx = xStart + (s - 0.5) * sliceW
+                    while segIdx < (n - 1) and coords[segIdx + 1].x < cx do
+                        segIdx = segIdx + 1
+                    end
+                    local c1, c2 = coords[segIdx], coords[segIdx + 1]
+                    local dx = c2.x - c1.x
+                    local cy = c1.y
+                    if dx > 0.001 then
+                        local frac = math.max(0, math.min(1, (cx - c1.x) / dx))
+                        cy = c1.y + (c2.y - c1.y) * frac
+                    end
+                    local sliceH = math.max(1, cy - plotBottom)
+                    local slice = self.areaSlices[s]
+                    slice:ClearAllPoints()
+                    slice:SetPoint("BOTTOMLEFT", self, "BOTTOMLEFT", xStart + (s - 1) * sliceW, plotBottom)
+                    slice:SetSize(math.max(1, sliceW + 0.6), sliceH)
+                    ApplyVerticalAreaFade(slice, r, g, b)
+                    slice:Show()
+                end
+            end
+        end
+
+        -- Draw crisp stock price line segments
         for i = 1, n - 1 do
             local line = AcquireLine(i)
             line:SetColorTexture(r, g, b, 0.95)
@@ -265,19 +386,32 @@ function ns.CreateGraphWidget(parent)
             line:Show()
         end
 
-        -- Draw interactive dots (decimate if > 40 points so it stays crisp)
-        local step = math.max(1, math.floor(n / 35))
+        -- Draw small 4x4 scan indicator pips (decimate if > 45 scans so chart stays clean)
+        local step = math.max(1, math.floor(n / 42))
         local dotIdx = 0
         for i = 1, n do
             if i == 1 or i == n or (i % step == 0) then
                 dotIdx = dotIdx + 1
-                local dot = AcquireDot(dotIdx)
+                local dot = AcquireScanPip(dotIdx)
                 dot:ClearAllPoints()
                 dot:SetPoint("CENTER", self, "BOTTOMLEFT", coords[i].x, coords[i].y)
-                dot.tex:SetColorTexture(r, g, b, 1)
+                -- Highlight the most recent scan slightly brighter
+                if i == n then
+                    dot.tex:SetColorTexture(1, 1, 1, 1)
+                    dot.tex:SetSize(5, 5)
+                else
+                    dot.tex:SetColorTexture(r, g, b, 0.95)
+                    dot.tex:SetSize(4, 4)
+                end
                 dot.pointData = {
                     t = coords[i].t,
                     value = coords[i].value,
+                    sx = coords[i].x,
+                    sy = coords[i].y,
+                    plotLeft = plotLeft,
+                    plotRight = plotRight,
+                    plotBottom = plotBottom,
+                    plotTop = plotTop,
                     refPrice = refPrice,
                     refLabel = meta.refLabel,
                     purchaseBase = meta.purchaseBase,
@@ -288,11 +422,19 @@ function ns.CreateGraphWidget(parent)
             end
         end
 
-        -- Draw X-axis date labels
+        -- Pin latest price badge on the right axis (classic stock chart callout)
+        self.latestTag:ClearAllPoints()
+        self.latestTag:SetPoint("LEFT", self, "BOTTOMLEFT", plotRight + 3, coords[n].y)
+        self.latestTag:SetBackdropColor(r * 0.35, g * 0.35, b * 0.35, 0.95)
+        self.latestTag:SetBackdropBorderColor(r, g, b, 0.95)
+        self.latestTag.text:SetText(ns.FormatMoneyShort(latestVal))
+        self.latestTag:Show()
+
+        -- Vertical grid lines + X-axis date labels
         if n == 1 then
             local xl = self.xLabels[1]
             xl:ClearAllPoints()
-            xl:SetPoint("TOP", self, "BOTTOMLEFT", coords[1].x, GRAPH_PADDING_BOTTOM - 6)
+            xl:SetPoint("TOP", self, "BOTTOMLEFT", coords[1].x, plotBottom - 6)
             xl:SetText(date("%m/%d %H:%M", points[1].t))
             xl:Show()
         else
@@ -300,10 +442,16 @@ function ns.CreateGraphWidget(parent)
             for i = 1, labelCount do
                 local frac = (i - 1) / (labelCount - 1)
                 local ts = tMin + frac * tSpan
-                local xPos = GRAPH_PADDING_LEFT + frac * plotW
+                local xPos = plotLeft + frac * plotW
+
+                local vgl = self.vGridLines[i]
+                vgl:SetStartPoint("BOTTOMLEFT", xPos, plotBottom)
+                vgl:SetEndPoint("BOTTOMLEFT", xPos, plotTop)
+                vgl:Show()
+
                 local xl = self.xLabels[i]
                 xl:ClearAllPoints()
-                xl:SetPoint("TOP", self, "BOTTOMLEFT", xPos, GRAPH_PADDING_BOTTOM - 6)
+                xl:SetPoint("TOP", self, "BOTTOMLEFT", xPos, plotBottom - 6)
                 xl:SetText(date("%m/%d", ts))
                 xl:Show()
             end
