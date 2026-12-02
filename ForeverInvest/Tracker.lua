@@ -262,10 +262,12 @@ local function IsAuctionReturnSubject(subject)
     end
     local patterns = {}
     if type(AUCTION_EXPIRED_MAIL_SUBJECT) == "string" then
-        table.insert(patterns, AUCTION_EXPIRED_MAIL_SUBJECT:gsub("%%s", ".*"))
+        local pat = AUCTION_EXPIRED_MAIL_SUBJECT:gsub("%%s", ".*")
+        table.insert(patterns, pat)
     end
     if type(AUCTION_REMOVED_MAIL_SUBJECT) == "string" then
-        table.insert(patterns, AUCTION_REMOVED_MAIL_SUBJECT:gsub("%%s", ".*"))
+        local pat = AUCTION_REMOVED_MAIL_SUBJECT:gsub("%%s", ".*")
+        table.insert(patterns, pat)
     end
     for _, pat in ipairs(patterns) do
         if subject:match(pat) then
