@@ -183,8 +183,10 @@ local function CollectKnownItemIDs()
     -- 1. Already tracked investments
     if ForeverInvestDB and ForeverInvestDB.profiles then
         local profile = ns.GetProfile()
-        for itemID in pairs(profile.investments) do
-            seen[itemID] = true
+        for _, inv in pairs(profile.investments) do
+            if inv.itemID then
+                seen[inv.itemID] = true
+            end
         end
     end
 
@@ -409,9 +411,10 @@ function ns.ScanTrackedItems()
     local searchStrings = {}
     local seen = {}
 
-    for itemID, inv in pairs(profile.investments) do
+    for _, inv in pairs(profile.investments) do
+        local itemID = inv.itemID
         local name = inv.name
-        if not name or name:match("^Item #") then
+        if (not name or name:match("^Item #")) and itemID then
             local fetched = ns.GetItemInfoSafe(itemID)
             if fetched and not fetched:match("^Item #") then
                 name = fetched
@@ -446,11 +449,42 @@ local function GetRealmKey()
     return realm .. "-" .. faction
 end
 
+local function NextLotKey(profile)
+    profile.nextLotID = (profile.nextLotID or 0) + 1
+    return "lot_" .. tostring(profile.nextLotID)
+end
+
+local function MigrateLegacyInvestments(profile)
+    local legacyKeys = {}
+    for k, inv in pairs(profile.investments) do
+        if type(k) == "number" or not inv.lotKey then
+            table.insert(legacyKeys, k)
+        end
+    end
+    if #legacyKeys == 0 then
+        return
+    end
+    table.sort(legacyKeys, function(a, b)
+        return tostring(a) < tostring(b)
+    end)
+    for _, oldKey in ipairs(legacyKeys) do
+        local inv = profile.investments[oldKey]
+        if inv then
+            local lotKey = inv.lotKey or NextLotKey(profile)
+            inv.lotKey = lotKey
+            inv.itemID = tonumber(inv.itemID) or tonumber(oldKey)
+            profile.investments[oldKey] = nil
+            profile.investments[lotKey] = inv
+        end
+    end
+end
+
 function ns.GetProfile()
     local key = GetRealmKey()
     if not ForeverInvestDB.profiles[key] then
         ForeverInvestDB.profiles[key] = {
-            investments = {},       -- [itemID] = { itemID, name, link, icon, quantity, purchasePrice, listingFee, pendingDeposits, realizedProfit, realizedProceeds, sales, ... }
+            nextLotID = 0,
+            investments = {},       -- [lotKey] = { lotKey, itemID, name, link, icon, quantity, purchasePrice, listingFee, pendingDeposits, realizedProfit, sales, ... }
             soldHistory = {},       -- archived completed trades (quantity reached 0)
             portfolioHistory = {},  -- { { t = timestamp, value = totalWealthCopper, cost = totalCostBasisCopper }, ... }
             realizedCash = 0,
@@ -459,13 +493,38 @@ function ns.GetProfile()
         }
     end
     local p = ForeverInvestDB.profiles[key]
+    p.nextLotID = p.nextLotID or 0
     p.investments = p.investments or {}
     p.soldHistory = p.soldHistory or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
     p.realizedCost = p.realizedCost or 0
     p.realizedProfit = p.realizedProfit or 0
+    MigrateLegacyInvestments(p)
     return p
+end
+
+--- Returns all open lots matching `itemID`, sorted oldest-first (FIFO).
+function ns.GetLotsByItemID(itemID)
+    itemID = tonumber(itemID)
+    if not itemID then return {} end
+    local profile = ns.GetProfile()
+    local lots = {}
+    for _, inv in pairs(profile.investments) do
+        if inv.itemID == itemID then
+            table.insert(lots, inv)
+        end
+    end
+    table.sort(lots, function(a, b)
+        local ta, tb = a.purchasedAt or 0, b.purchasedAt or 0
+        if ta ~= tb then return ta < tb end
+        return (a.lotKey or "") < (b.lotKey or "")
+    end)
+    return lots
+end
+
+function ns.HasTrackedItem(itemID)
+    return #ns.GetLotsByItemID(itemID) > 0
 end
 
 function ns.NotifyDataChanged()
@@ -524,7 +583,8 @@ function ns.FormatCharacterName(name, classFile)
     return "|cff9fb4cc" .. name .. "|r"
 end
 
---- Adds a purchase (auto-tracked or manual) and updates weighted-average purchase price.
+--- Adds a purchase as its own separate investment lot.
+--- Manual purchase prices apply ONLY to that specific lot, never as a blanket price for other lots.
 function ns.RecordPurchase(itemID, quantity, unitPriceCopper, itemLink, isManual)
     itemID = tonumber(itemID)
     quantity = math.max(1, math.floor(tonumber(quantity) or 1))
@@ -544,76 +604,39 @@ function ns.RecordPurchase(itemID, quantity, unitPriceCopper, itemLink, isManual
     end
 
     local now = time()
-    local existing = profile.investments[itemID]
-
-    if existing then
-        local totalQty = existing.quantity + quantity
-        if existing.manualOverride and not isManual then
-            -- Respect manual price override on quantity additions unless user changes it
-            existing.quantity = totalQty
-        else
-            local oldTotal = existing.purchasePrice * existing.quantity
-            local newTotal = effectivePrice * quantity
-            existing.purchasePrice = math.floor((oldTotal + newTotal) / totalQty + 0.5)
-            existing.quantity = totalQty
-            if isManual then
-                existing.manualOverride = true
-            end
-        end
-        if not existing.addedBy then
-            existing.addedBy = charName
-            existing.addedByClass = charClass
-        end
-        existing.lastUpdatedBy = charName
-        existing.lastUpdatedByClass = charClass
-        existing.characters = existing.characters or {}
-        existing.characters[charName] = {
-            qty = ((existing.characters[charName] and existing.characters[charName].qty) or 0) + quantity,
-            class = charClass,
-        }
-        if name and not name:match("^Item #") then
-            existing.name = name
-        end
-        if resolvedLink then
-            existing.link = resolvedLink
-        end
-        if icon then
-            existing.icon = icon
-        end
-        AppendHistoryPoint(existing.history, marketPrice or effectivePrice, now)
-    else
-        local entry = {
-            itemID = itemID,
-            name = name,
-            link = resolvedLink,
-            icon = icon,
-            quantity = quantity,
-            purchasePrice = math.floor(effectivePrice + 0.5),
-            listingFee = 0,
-            manualOverride = isManual and true or false,
-            purchasedAt = now,
-            addedBy = charName,
-            addedByClass = charClass,
-            lastUpdatedBy = charName,
-            lastUpdatedByClass = charClass,
-            characters = {
-                [charName] = { qty = quantity, class = charClass },
-            },
-            history = {},
-        }
-        AppendHistoryPoint(entry.history, marketPrice or effectivePrice, now)
-        profile.investments[itemID] = entry
-    end
+    local lotKey = NextLotKey(profile)
+    local entry = {
+        lotKey = lotKey,
+        itemID = itemID,
+        name = name,
+        link = resolvedLink,
+        icon = icon,
+        quantity = quantity,
+        purchasePrice = math.floor(effectivePrice + 0.5),
+        listingFee = 0,
+        manualOverride = isManual and true or false,
+        purchasedAt = now,
+        addedBy = charName,
+        addedByClass = charClass,
+        lastUpdatedBy = charName,
+        lastUpdatedByClass = charClass,
+        characters = {
+            [charName] = { qty = quantity, class = charClass },
+        },
+        history = {},
+    }
+    AppendHistoryPoint(entry.history, marketPrice or effectivePrice, now)
+    profile.investments[lotKey] = entry
 
     ns.RecordPortfolioSnapshot(now)
     ns.NotifyDataChanged()
-    return true
+    return true, lotKey
 end
 
---- Manually overrides the purchase price, quantity, and/or total listing fee of a tracked investment.
-function ns.UpdateInvestment(itemID, newPurchasePriceCopper, newQuantity, newListingFeeCopper)
+--- Manually overrides the purchase price, quantity, and/or total listing fee of a SPECIFIC lot.
+function ns.UpdateInvestment(lotKey, newPurchasePriceCopper, newQuantity, newListingFeeCopper)
     local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
+    local inv = profile.investments[lotKey]
     if not inv then
         return false
     end
@@ -634,16 +657,19 @@ function ns.UpdateInvestment(itemID, newPurchasePriceCopper, newQuantity, newLis
     return true
 end
 
---- Accumulates a confirmed lost listing fee onto a tracked investment.
-function ns.AddListingFee(itemID, feeCopper)
-    itemID = tonumber(itemID)
+--- Accumulates a confirmed lost listing fee onto a specific lot (or oldest lot if itemID is passed).
+function ns.AddListingFee(lotKeyOrItemID, feeCopper)
     feeCopper = tonumber(feeCopper)
-    if not itemID or not feeCopper or feeCopper <= 0 then
+    if not lotKeyOrItemID or not feeCopper or feeCopper <= 0 then
         return false
     end
 
     local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
+    local inv = profile.investments[lotKeyOrItemID]
+    if not inv and tonumber(lotKeyOrItemID) then
+        local lots = ns.GetLotsByItemID(tonumber(lotKeyOrItemID))
+        inv = lots[1]
+    end
     if not inv then
         return false
     end
@@ -657,7 +683,7 @@ function ns.AddListingFee(itemID, feeCopper)
     return true
 end
 
---- Records a pending AH listing deposit (refunded if sold, converted to lost listingFee if returned unsold).
+--- Records a pending AH listing deposit on the oldest open lot of `itemID` (FIFO).
 function ns.RecordPendingListing(itemID, qty, depositCopper)
     itemID = tonumber(itemID)
     qty = math.max(1, math.floor(tonumber(qty) or 1))
@@ -666,8 +692,8 @@ function ns.RecordPendingListing(itemID, qty, depositCopper)
         return false
     end
 
-    local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
+    local lots = ns.GetLotsByItemID(itemID)
+    local inv = lots[1]
     if not inv then
         return false
     end
@@ -715,7 +741,7 @@ local function ConsumePendingDeposit(inv, qty)
 end
 
 --- Called when an unsold (expired/canceled) auction is looted from the mailbox.
---- Converts the pending deposit (or fallback estimate) into a permanent lost listingFee.
+--- Finds the oldest open lot of `itemID` with a pending deposit (or oldest lot) and locks in the lost fee.
 function ns.RecordReturnedListing(itemID, returnedQty, fallbackDepositCopper)
     itemID = tonumber(itemID)
     returnedQty = math.max(1, math.floor(tonumber(returnedQty) or 1))
@@ -723,19 +749,29 @@ function ns.RecordReturnedListing(itemID, returnedQty, fallbackDepositCopper)
         return false, 0
     end
 
-    local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
-    if not inv then
+    local lots = ns.GetLotsByItemID(itemID)
+    if #lots == 0 then
         return false, 0
     end
 
-    local lostDeposit = ConsumePendingDeposit(inv, returnedQty)
+    local targetLot = lots[1]
+    local lostDeposit = 0
+    for _, lot in ipairs(lots) do
+        if lot.pendingDeposits and #lot.pendingDeposits > 0 then
+            lostDeposit = ConsumePendingDeposit(lot, returnedQty)
+            if lostDeposit > 0 then
+                targetLot = lot
+                break
+            end
+        end
+    end
+
     if lostDeposit <= 0 and fallbackDepositCopper and fallbackDepositCopper > 0 then
         lostDeposit = math.floor(fallbackDepositCopper + 0.5)
     end
 
     if lostDeposit > 0 then
-        inv.listingFee = (inv.listingFee or 0) + lostDeposit
+        targetLot.listingFee = (targetLot.listingFee or 0) + lostDeposit
         ns.RecordPortfolioSnapshot(time())
         ns.NotifyDataChanged()
         return true, lostDeposit
@@ -750,30 +786,28 @@ function ns.FindTrackedItemByName(itemName)
     end
     local target = itemName:lower()
     local profile = ns.GetProfile()
-    for itemID, inv in pairs(profile.investments) do
-        if inv.name and inv.name:lower() == target then
-            return itemID
+    for _, inv in pairs(profile.investments) do
+        if inv.name and inv.name:lower() == target and inv.itemID then
+            return inv.itemID
         end
     end
     return nil
 end
 
---- Records a partial or full sale with proportional cost & listing-fee allocation.
---- opts = { directTrade = bool, explicitAHCut = number|nil, refundedDeposit = number|nil, source = "manual"|"ah" }
-function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
+--- Records a partial or full sale on a SPECIFIC lot (`lotKey`) with proportional cost & listing-fee allocation.
+function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
     opts = opts or {}
-    itemID = tonumber(itemID)
     soldQty = math.floor(tonumber(soldQty) or 0)
     unitSalePriceCopper = math.floor((tonumber(unitSalePriceCopper) or 0) + 0.5)
 
-    if not itemID or soldQty <= 0 or unitSalePriceCopper < 0 then
+    if not lotKey or soldQty <= 0 or unitSalePriceCopper < 0 then
         return false, "Invalid sale quantity or price."
     end
 
     local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
+    local inv = profile.investments[lotKey]
     if not inv then
-        return false, "Item is not in active investments."
+        return false, "Lot is not in active investments."
     end
 
     local openQty = inv.quantity or 1
@@ -807,7 +841,7 @@ function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
     local charName, charClass = ns.GetCurrentCharacterInfo()
     local now = time()
 
-    -- Deduct proportional lost listing fees from the remaining open position
+    -- Deduct proportional lost listing fees from the remaining open lot
     inv.listingFee = math.max(0, (inv.listingFee or 0) - allocatedListingFee)
     inv.quantity = openQty - actualQty
     inv.realizedProfit = (inv.realizedProfit or 0) + saleProfit
@@ -838,7 +872,6 @@ function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
 
     local archived = false
     if inv.quantity <= 0 then
-        -- Archive completed trade into Sold / History; future buys start a fresh open position
         local totalCost = inv.realizedCost or allocatedTotalCost
         local roiPct = totalCost > 0 and ((inv.realizedProfit / totalCost) * 100) or 0
         table.insert(profile.soldHistory, 1, {
@@ -863,12 +896,14 @@ function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
         if #profile.soldHistory > 200 then
             table.remove(profile.soldHistory)
         end
-        profile.investments[itemID] = nil
+        profile.investments[lotKey] = nil
         archived = true
     end
 
-    ns.RecordPortfolioSnapshot(now)
-    ns.NotifyDataChanged()
+    if not opts.skipRefresh then
+        ns.RecordPortfolioSnapshot(now)
+        ns.NotifyDataChanged()
+    end
     return true, {
         qty = actualQty,
         saleProfit = saleProfit,
@@ -877,6 +912,67 @@ function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
         ahCut = ahCut,
         archived = archived,
     }
+end
+
+--- FIFO-sells `soldQty` across open lots of `itemID` (used by automatic AH mailbox sales).
+function ns.RecordSaleByItemID(itemID, soldQty, unitSalePriceCopper, opts)
+    opts = opts or {}
+    local lots = ns.GetLotsByItemID(itemID)
+    if #lots == 0 then
+        return false, "Item is not in active investments."
+    end
+
+    local remaining = math.floor(tonumber(soldQty) or 0)
+    if remaining <= 0 then
+        return false, "Invalid sale quantity."
+    end
+
+    local totalSold = 0
+    local totalProfit = 0
+    local archivedCount = 0
+    local explicitCutLeft = opts.explicitAHCut
+
+    for _, lot in ipairs(lots) do
+        if remaining <= 0 then break end
+        local take = math.min(remaining, lot.quantity or 1)
+        local cutShare = nil
+        if explicitCutLeft ~= nil then
+            if take >= remaining then
+                cutShare = explicitCutLeft
+                explicitCutLeft = 0
+            else
+                cutShare = math.floor(explicitCutLeft * (take / remaining) + 0.5)
+                explicitCutLeft = math.max(0, explicitCutLeft - cutShare)
+            end
+        end
+
+        local ok, info = ns.RecordSale(lot.lotKey, take, unitSalePriceCopper, {
+            source = opts.source or "ah",
+            directTrade = opts.directTrade,
+            explicitAHCut = cutShare,
+            skipRefresh = true,
+        })
+        if ok and info then
+            totalSold = totalSold + info.qty
+            totalProfit = totalProfit + info.saleProfit
+            if info.archived then
+                archivedCount = archivedCount + 1
+            end
+            remaining = remaining - info.qty
+        end
+    end
+
+    if totalSold > 0 then
+        ns.RecordPortfolioSnapshot(time())
+        ns.NotifyDataChanged()
+        return true, {
+            qty = totalSold,
+            saleProfit = totalProfit,
+            archived = archivedCount > 0,
+            archivedCount = archivedCount,
+        }
+    end
+    return false, "No remaining quantity to sell."
 end
 
 function ns.RemoveSoldHistory(index)
@@ -928,10 +1024,90 @@ function ns.GetInvestmentMetrics(inv)
     return currentUnit, marketTotal, purchaseTotal, listingFee, ahCut, netProfit, roiPct, breakEvenUnit
 end
 
-function ns.RemoveInvestment(itemID)
+--- Computes combined weighted-average metrics across ALL open lots of `itemID` (for folded dropdown view).
+function ns.GetCombinedItemMetrics(itemID)
+    local lots = ns.GetLotsByItemID(itemID)
+    if #lots == 0 then
+        return nil
+    end
+
+    local totalQty = 0
+    local totalPurchase = 0
+    local totalListingFee = 0
+    local totalMarket = 0
+    local totalAHCut = 0
+    local totalNetProfit = 0
+    local totalRealized = 0
+    local totalSoldQty = 0
+    local currentUnit = 0
+    local mergedHistoryMap = {}
+
+    for _, inv in ipairs(lots) do
+        local qty = inv.quantity or 1
+        local uPrice, mTotal, pTotal, lFee, cut, nProfit = ns.GetInvestmentMetrics(inv)
+        currentUnit = uPrice
+        totalQty = totalQty + qty
+        totalPurchase = totalPurchase + pTotal
+        totalListingFee = totalListingFee + lFee
+        totalMarket = totalMarket + mTotal
+        totalAHCut = totalAHCut + cut
+        totalNetProfit = totalNetProfit + nProfit
+        totalRealized = totalRealized + (inv.realizedProfit or 0)
+        totalSoldQty = totalSoldQty + (inv.totalSoldQty or 0)
+
+        for _, pt in ipairs(inv.history or {}) do
+            local bucket = math.floor(pt.t / 600) * 600
+            if not mergedHistoryMap[bucket] or pt.t > mergedHistoryMap[bucket].t then
+                mergedHistoryMap[bucket] = { t = pt.t, value = pt.price }
+            end
+        end
+    end
+
+    local historyPoints = {}
+    for _, pt in pairs(mergedHistoryMap) do
+        table.insert(historyPoints, pt)
+    end
+    table.sort(historyPoints, function(a, b) return a.t < b.t end)
+
+    local avgBuyUnit = totalQty > 0 and math.floor((totalPurchase / totalQty) + 0.5) or 0
+    local feePerUnit = totalQty > 0 and math.floor((totalListingFee / totalQty) + 0.5) or 0
+    local totalCost = totalPurchase + totalListingFee
+    local roiPct = totalCost > 0 and ((totalNetProfit / totalCost) * 100) or 0
+    local breakEvenUnit = totalQty > 0 and (totalCost / totalQty) or avgBuyUnit
+    if ns.IsAHCutEnabled() then
+        breakEvenUnit = math.floor((breakEvenUnit / 0.95) + 0.5)
+    else
+        breakEvenUnit = math.floor(breakEvenUnit + 0.5)
+    end
+
+    return {
+        itemID = itemID,
+        name = lots[1].name,
+        link = lots[1].link,
+        icon = lots[1].icon,
+        lotCount = #lots,
+        lots = lots,
+        totalQty = totalQty,
+        currentUnit = currentUnit,
+        avgBuyUnit = avgBuyUnit,
+        totalPurchase = totalPurchase,
+        totalListingFee = totalListingFee,
+        feePerUnit = feePerUnit,
+        totalMarket = totalMarket,
+        totalAHCut = totalAHCut,
+        totalNetProfit = totalNetProfit,
+        roiPct = roiPct,
+        breakEvenUnit = breakEvenUnit,
+        totalRealized = totalRealized,
+        totalSoldQty = totalSoldQty,
+        historyPoints = historyPoints,
+    }
+end
+
+function ns.RemoveInvestment(lotKey)
     local profile = ns.GetProfile()
-    if profile.investments[itemID] then
-        profile.investments[itemID] = nil
+    if profile.investments[lotKey] then
+        profile.investments[lotKey] = nil
         ns.RecordPortfolioSnapshot(time())
         ns.NotifyDataChanged()
         return true
@@ -993,33 +1169,39 @@ function ns.RecordPortfolioSnapshot(now)
     end
 end
 
---- Applies a guild-synced price snapshot for a tracked item (debounced UI refresh handled by caller).
+--- Applies a guild-synced price snapshot across ALL open lots of `itemID`.
 function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
-    local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
-    if not inv or not priceCopper or priceCopper <= 0 then
+    if not priceCopper or priceCopper <= 0 then
+        return false
+    end
+
+    local lots = ns.GetLotsByItemID(itemID)
+    if #lots == 0 then
         return false
     end
 
     scanTime = tonumber(scanTime) or time()
-    local lastPoint = inv.history and inv.history[#inv.history]
-    if lastPoint and scanTime < lastPoint.t then
-        return false
+    local updatedAny = false
+    for _, inv in ipairs(lots) do
+        local lastPoint = inv.history and inv.history[#inv.history]
+        if not lastPoint or scanTime >= lastPoint.t then
+            inv.guildPrice = math.floor(priceCopper + 0.5)
+            inv.guildPriceTime = scanTime
+            AppendHistoryPoint(inv.history, inv.guildPrice, scanTime)
+            updatedAny = true
+        end
     end
-
-    inv.guildPrice = math.floor(priceCopper + 0.5)
-    inv.guildPriceTime = scanTime
-    AppendHistoryPoint(inv.history, inv.guildPrice, scanTime)
-    return true
+    return updatedAny
 end
 
---- Refreshes all tracked items from Auctionator's latest scan data.
+--- Refreshes all tracked lots from Auctionator's latest scan data.
 function ns.RefreshAllPrices()
     local profile = ns.GetProfile()
     local now = time()
     local updated = 0
 
-    for itemID, inv in pairs(profile.investments) do
+    for _, inv in pairs(profile.investments) do
+        local itemID = inv.itemID
         local name, link, _, icon = ns.GetItemInfoSafe(itemID)
         if name and not name:match("^Item #") then
             inv.name = name
@@ -1102,18 +1284,19 @@ initFrame:SetScript("OnEvent", function(self, event, arg1)
         end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1
-        local profile = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetProfile()
-        if profile and profile.investments[itemID] then
+        local lots = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetLotsByItemID(itemID)
+        if lots and #lots > 0 then
             local name, link, _, icon = ns.GetItemInfoSafe(itemID)
-            local inv = profile.investments[itemID]
-            if name and not name:match("^Item #") then
-                inv.name = name
-            end
-            if link then
-                inv.link = link
-            end
-            if icon then
-                inv.icon = icon
+            for _, inv in ipairs(lots) do
+                if name and not name:match("^Item #") then
+                    inv.name = name
+                end
+                if link then
+                    inv.link = link
+                end
+                if icon then
+                    inv.icon = icon
+                end
             end
             ns.NotifyDataChanged()
         end

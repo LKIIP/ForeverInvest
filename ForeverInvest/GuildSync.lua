@@ -208,8 +208,13 @@ function ns.RequestGuildSync()
 
     local profile = ns.GetProfile()
     local itemIDs = {}
-    for itemID in pairs(profile.investments) do
-        table.insert(itemIDs, tostring(itemID))
+    local seenIDs = {}
+    for _, inv in pairs(profile.investments) do
+        local id = inv.itemID
+        if id and not seenIDs[id] then
+            seenIDs[id] = true
+            table.insert(itemIDs, tostring(id))
+        end
     end
     if #itemIDs == 0 then
         return false, "No tracked investments to sync."

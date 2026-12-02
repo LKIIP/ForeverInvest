@@ -5,8 +5,10 @@ local _, ns = ...
 --------------------------------------------------------------------------------
 
 local mainFrame = nil
-local selectedItemID = nil -- nil = Portfolio overview; number = specific itemID
-local sidebarMode = "active" -- "active" | "sold"
+local selectedLotKey = nil       -- specific lot key ("lot_1"), or nil
+local selectedGroupItemID = nil  -- itemID when viewing combined averaged graph across multiple lots
+local expandedGroups = {}        -- [itemID] = true when multi-lot dropdown is expanded
+local sidebarMode = "active"     -- "active" | "sold"
 local selectedSoldIndex = nil
 local rowPool = {}
 local ShowRecordSalePopup -- forward declaration
@@ -115,8 +117,8 @@ local function RefreshUI()
         mainFrame.portfolioBtn:Hide()
     end
 
-    -- Highlight Portfolio Overview button if selectedItemID == nil
-    if sidebarMode == "active" and selectedItemID == nil then
+    -- Highlight Portfolio Overview button if neither a lot nor a multi-lot group is selected
+    if sidebarMode == "active" and selectedLotKey == nil and selectedGroupItemID == nil then
         mainFrame.portfolioBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
         mainFrame.portfolioBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
     else
@@ -125,8 +127,11 @@ local function RefreshUI()
     end
 
     -- Reset stale selections
-    if selectedItemID and not profile.investments[selectedItemID] then
-        selectedItemID = nil
+    if selectedLotKey and not profile.investments[selectedLotKey] then
+        selectedLotKey = nil
+    end
+    if selectedGroupItemID and not ns.HasTrackedItem(selectedGroupItemID) then
+        selectedGroupItemID = nil
     end
     if selectedSoldIndex and not (profile.soldHistory and profile.soldHistory[selectedSoldIndex]) then
         selectedSoldIndex = nil
@@ -139,112 +144,246 @@ local function RefreshUI()
     local scrollChild = mainFrame.listScrollChild
     local rowHeight = 42
 
-    if sidebarMode == "active" then
-        local items = {}
-        for _, inv in pairs(profile.investments) do
-            table.insert(items, inv)
+    local function AcquireSidebarRow(idx)
+        local row = rowPool[idx]
+        if not row then
+            row = CreateFrame("Button", nil, scrollChild, "BackdropTemplate")
+            row:SetHeight(rowHeight - 4)
+            StyleBackdrop(row, 0.11, 0.13, 0.18, 1, 0.22, 0.25, 0.33)
+
+            row.icon = row:CreateTexture(nil, "ARTWORK")
+            row.icon:SetSize(26, 26)
+            row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
+
+            row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            row.nameText:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
+            row.nameText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+            row.nameText:SetJustifyH("LEFT")
+            row.nameText:SetWordWrap(false)
+
+            row.subText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            row.subText:SetPoint("BOTTOMLEFT", row.icon, "BOTTOMRIGHT", 6, 1)
+            row.subText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+            row.subText:SetJustifyH("LEFT")
+            row.subText:SetWordWrap(false)
+
+            rowPool[idx] = row
         end
-        table.sort(items, function(a, b)
+        return row
+    end
+
+    if sidebarMode == "active" then
+        -- Group open lots by itemID so multi-lot items fold neatly under an expandable parent row
+        local groupsByID = {}
+        local groupList = {}
+        for _, inv in pairs(profile.investments) do
+            local id = inv.itemID
+            if id then
+                if not groupsByID[id] then
+                    groupsByID[id] = { itemID = id, name = inv.name or ("Item #" .. id), lots = {} }
+                    table.insert(groupList, groupsByID[id])
+                end
+                table.insert(groupsByID[id].lots, inv)
+            end
+        end
+        table.sort(groupList, function(a, b)
             return (a.name or "") < (b.name or "")
         end)
 
-        for idx, inv in ipairs(items) do
-            local row = rowPool[idx]
-            if not row then
-                row = CreateFrame("Button", nil, scrollChild, "BackdropTemplate")
-                row:SetHeight(rowHeight - 4)
-                StyleBackdrop(row, 0.11, 0.13, 0.18, 1, 0.22, 0.25, 0.33)
+        local visualIdx = 0
+        for _, group in ipairs(groupList) do
+            table.sort(group.lots, function(a, b)
+                local ta, tb = a.purchasedAt or 0, b.purchasedAt or 0
+                if ta ~= tb then return ta < tb end
+                return (a.lotKey or "") < (b.lotKey or "")
+            end)
 
-                row.icon = row:CreateTexture(nil, "ARTWORK")
+            if #group.lots == 1 then
+                -- Single-lot item: render directly
+                local inv = group.lots[1]
+                visualIdx = visualIdx + 1
+                local row = AcquireSidebarRow(visualIdx)
+                row:ClearAllPoints()
+                row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((visualIdx - 1) * rowHeight))
+                row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((visualIdx - 1) * rowHeight))
                 row.icon:SetSize(26, 26)
                 row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
+                row.icon:SetTexture(inv.icon or 134400)
+                row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", inv.name or ("Item #" .. inv.itemID), inv.quantity or 1))
 
-                row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-                row.nameText:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
-                row.nameText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-                row.nameText:SetJustifyH("LEFT")
-                row.nameText:SetWordWrap(false)
+                local currentUnit, _, purchaseTotal, listingFee, _, netProfit, itemRoiPct = ns.GetInvestmentMetrics(inv)
+                local pctStr = "|cff888888--|r"
+                if (purchaseTotal + listingFee) > 0 then
+                    local c = itemRoiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                    pctStr = string.format("%s%+.1f%%|r", c, itemRoiPct)
+                end
+                local charTag = inv.addedBy and ("  |cff667085-|r " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
+                row.subText:SetText(string.format("%s  %s%s", ns.FormatMoneyShort(currentUnit), pctStr, charTag))
 
-                row.subText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-                row.subText:SetPoint("BOTTOMLEFT", row.icon, "BOTTOMRIGHT", 6, 1)
-                row.subText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-                row.subText:SetJustifyH("LEFT")
-                row.subText:SetWordWrap(false)
+                if selectedLotKey == inv.lotKey then
+                    row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+                    row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                else
+                    row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
+                    row:SetBackdropColor(0.11, 0.13, 0.18, 1)
+                end
 
-                rowPool[idx] = row
-            end
+                row:SetScript("OnClick", function()
+                    selectedGroupItemID = nil
+                    selectedLotKey = inv.lotKey
+                    RefreshUI()
+                end)
 
-            row:ClearAllPoints()
-            row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((idx - 1) * rowHeight))
-            row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
-
-            row.icon:SetTexture(inv.icon or 134400)
-            row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", inv.name or ("Item #" .. inv.itemID), inv.quantity or 1))
-
-            local currentUnit, _, purchaseTotal, listingFee, _, netProfit, itemRoiPct = ns.GetInvestmentMetrics(inv)
-            local pctStr = "|cff888888--|r"
-            if (purchaseTotal + listingFee) > 0 then
-                local c = itemRoiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
-                pctStr = string.format("%s%+.1f%%|r", c, itemRoiPct)
-            end
-            local charTag = inv.addedBy and ("  |cff667085-|r " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
-            row.subText:SetText(string.format("%s  %s%s", ns.FormatMoneyShort(currentUnit), pctStr, charTag))
-
-            if selectedItemID == inv.itemID then
-                row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-                row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                row:SetScript("OnEnter", function(self)
+                    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    GameTooltip:ClearLines()
+                    GameTooltip:AddLine(inv.link or inv.name or ("Item #" .. inv.itemID), 1, 1, 1)
+                    GameTooltip:AddDoubleLine("Added by:", ns.FormatCharacterName(inv.addedBy, inv.addedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
+                    if inv.lastListedBy then
+                        GameTooltip:AddDoubleLine("Last listed by:", ns.FormatCharacterName(inv.lastListedBy, inv.lastListedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
+                    end
+                    GameTooltip:AddDoubleLine("Buy (unit):", ns.FormatMoney(inv.purchasePrice), 0.75, 0.8, 0.88, 1, 1, 1)
+                    if listingFee > 0 then
+                        GameTooltip:AddDoubleLine("Lost List Fees:", ns.FormatMoney(listingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
+                    end
+                    local nc = netProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                    GameTooltip:AddDoubleLine("Unrealized P&L:", string.format("%s (%+.1f%%)", ns.FormatMoney(netProfit, true), itemRoiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
+                    if inv.totalSoldQty and inv.totalSoldQty > 0 then
+                        local rc = (inv.realizedProfit or 0) >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                        GameTooltip:AddDoubleLine(
+                            string.format("Realized (%d sold):", inv.totalSoldQty),
+                            ns.FormatMoney(inv.realizedProfit or 0, true),
+                            0.75, 0.8, 0.88, rc[1], rc[2], rc[3]
+                        )
+                    end
+                    GameTooltip:Show()
+                end)
+                row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                row:Show()
             else
-                row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
-                row:SetBackdropColor(0.11, 0.13, 0.18, 1)
+                -- Multi-lot item: render expandable parent row (averaged combined view) + optional indented child lots
+                local combined = ns.GetCombinedItemMetrics(group.itemID)
+                local isExpanded = expandedGroups[group.itemID] and true or false
+                visualIdx = visualIdx + 1
+                local parentRow = AcquireSidebarRow(visualIdx)
+                parentRow:ClearAllPoints()
+                parentRow:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((visualIdx - 1) * rowHeight))
+                parentRow:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((visualIdx - 1) * rowHeight))
+                parentRow.icon:SetSize(26, 26)
+                parentRow.icon:SetPoint("LEFT", parentRow, "LEFT", 6, 0)
+                parentRow.icon:SetTexture(combined.icon or 134400)
+
+                local arrow = isExpanded and "|cff4fd1c5[-]|r " or "|cff4fd1c5[+]|r "
+                parentRow.nameText:SetText(string.format(
+                    "%s%s |cff8b95a5x%d (%d)|r",
+                    arrow,
+                    combined.name or ("Item #" .. group.itemID),
+                    combined.totalQty,
+                    combined.lotCount
+                ))
+
+                local pctStr = "|cff888888--|r"
+                if (combined.totalPurchase + combined.totalListingFee) > 0 then
+                    local c = combined.roiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                    pctStr = string.format("%s%+.1f%%|r", c, combined.roiPct)
+                end
+                parentRow.subText:SetText(string.format("%s  %s  |cff8b95a5Avg %s|r", ns.FormatMoneyShort(combined.currentUnit), pctStr, ns.FormatMoneyShort(combined.avgBuyUnit)))
+
+                if selectedGroupItemID == group.itemID and selectedLotKey == nil then
+                    parentRow:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+                    parentRow:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                else
+                    parentRow:SetBackdropBorderColor(0.24, 0.30, 0.40, 1)
+                    parentRow:SetBackdropColor(0.12, 0.14, 0.20, 1)
+                end
+
+                parentRow:SetScript("OnClick", function()
+                    expandedGroups[group.itemID] = not expandedGroups[group.itemID]
+                    selectedLotKey = nil
+                    selectedGroupItemID = group.itemID
+                    RefreshUI()
+                end)
+
+                parentRow:SetScript("OnEnter", function(self)
+                    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    GameTooltip:ClearLines()
+                    GameTooltip:AddLine(string.format("%s (%d Lots — Averaged)", combined.link or combined.name, combined.lotCount), 1, 1, 1)
+                    GameTooltip:AddDoubleLine("Total Qty:", "x" .. tostring(combined.totalQty), 0.75, 0.8, 0.88, 1, 1, 1)
+                    GameTooltip:AddDoubleLine("Avg Buy (unit):", ns.FormatMoney(combined.avgBuyUnit), 0.75, 0.8, 0.88, 1, 1, 1)
+                    if combined.totalListingFee > 0 then
+                        GameTooltip:AddDoubleLine("Combined Lost Fees:", ns.FormatMoney(combined.totalListingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
+                    end
+                    local nc = combined.totalNetProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                    GameTooltip:AddDoubleLine("Combined P&L:", string.format("%s (%+.1f%%)", ns.FormatMoney(combined.totalNetProfit, true), combined.roiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
+                    GameTooltip:AddLine("Click to expand/collapse lots & view averaged graph", 0.55, 0.62, 0.72)
+                    GameTooltip:Show()
+                end)
+                parentRow:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                parentRow:Show()
+
+                if isExpanded then
+                    for lotIdx, inv in ipairs(group.lots) do
+                        visualIdx = visualIdx + 1
+                        local childRow = AcquireSidebarRow(visualIdx)
+                        childRow:ClearAllPoints()
+                        childRow:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 12, -((visualIdx - 1) * rowHeight))
+                        childRow:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((visualIdx - 1) * rowHeight))
+                        childRow.icon:SetSize(20, 20)
+                        childRow.icon:SetPoint("LEFT", childRow, "LEFT", 6, 0)
+                        childRow.icon:SetTexture(inv.icon or 134400)
+
+                        local _, _, purchaseTotal, listingFee, _, netProfit, itemRoiPct = ns.GetInvestmentMetrics(inv)
+                        local pctStrLot = "|cff888888--|r"
+                        if (purchaseTotal + listingFee) > 0 then
+                            local c = itemRoiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                            pctStrLot = string.format("%s%+.1f%%|r", c, itemRoiPct)
+                        end
+
+                        childRow.nameText:SetText(string.format(
+                            "|cff4fd1c5#%d|r  x%d @ %s%s",
+                            lotIdx,
+                            inv.quantity or 1,
+                            ns.FormatMoneyShort(inv.purchasePrice),
+                            inv.manualOverride and " |cffffb84d*|r" or ""
+                        ))
+                        local charTag = inv.addedBy and ("  " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
+                        childRow.subText:SetText(string.format("%s%s  |cff8b95a5%s|r", pctStrLot, charTag, date("%m/%d", inv.purchasedAt or time())))
+
+                        if selectedLotKey == inv.lotKey then
+                            childRow:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+                            childRow:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                        else
+                            childRow:SetBackdropBorderColor(0.20, 0.23, 0.30, 1)
+                            childRow:SetBackdropColor(0.09, 0.10, 0.15, 1)
+                        end
+
+                        childRow:SetScript("OnClick", function()
+                            selectedGroupItemID = nil
+                            selectedLotKey = inv.lotKey
+                            RefreshUI()
+                        end)
+
+                        childRow:SetScript("OnEnter", function(self)
+                            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                            GameTooltip:ClearLines()
+                            GameTooltip:AddLine(string.format("%s — Lot #%d", inv.link or inv.name, lotIdx), 1, 1, 1)
+                            GameTooltip:AddDoubleLine("Added by:", ns.FormatCharacterName(inv.addedBy, inv.addedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
+                            GameTooltip:AddDoubleLine("Buy (unit):", ns.FormatMoney(inv.purchasePrice), 0.75, 0.8, 0.88, 1, 1, 1)
+                            if listingFee > 0 then
+                                GameTooltip:AddDoubleLine("Lost List Fees:", ns.FormatMoney(listingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
+                            end
+                            local nc = netProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                            GameTooltip:AddDoubleLine("Lot P&L:", string.format("%s (%+.1f%%)", ns.FormatMoney(netProfit, true), itemRoiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
+                            GameTooltip:Show()
+                        end)
+                        childRow:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                        childRow:Show()
+                    end
+                end
             end
-
-            row:SetScript("OnClick", function()
-                selectedItemID = inv.itemID
-                RefreshUI()
-            end)
-
-            row:SetScript("OnEnter", function(self)
-                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:ClearLines()
-                GameTooltip:AddLine(inv.link or inv.name or ("Item #" .. inv.itemID), 1, 1, 1)
-                GameTooltip:AddDoubleLine("Added by:", ns.FormatCharacterName(inv.addedBy, inv.addedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
-                if inv.lastListedBy then
-                    GameTooltip:AddDoubleLine("Last listed by:", ns.FormatCharacterName(inv.lastListedBy, inv.lastListedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
-                end
-                if inv.characters then
-                    local contrib = {}
-                    for cName, cInfo in pairs(inv.characters) do
-                        table.insert(contrib, string.format("%s (x%d)", ns.FormatCharacterName(cName, cInfo.class), cInfo.qty or 0))
-                    end
-                    if #contrib > 1 then
-                        table.sort(contrib)
-                        GameTooltip:AddDoubleLine("Bought on:", table.concat(contrib, ", "), 0.75, 0.8, 0.88, 1, 1, 1)
-                    end
-                end
-                GameTooltip:AddDoubleLine("Buy (unit):", ns.FormatMoney(inv.purchasePrice), 0.75, 0.8, 0.88, 1, 1, 1)
-                if listingFee > 0 then
-                    GameTooltip:AddDoubleLine("Lost List Fees:", ns.FormatMoney(listingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
-                end
-                local nc = netProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
-                GameTooltip:AddDoubleLine("Unrealized P&L:", string.format("%s (%+.1f%%)", ns.FormatMoney(netProfit, true), itemRoiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
-                if inv.totalSoldQty and inv.totalSoldQty > 0 then
-                    local rc = (inv.realizedProfit or 0) >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
-                    GameTooltip:AddDoubleLine(
-                        string.format("Realized (%d sold):", inv.totalSoldQty),
-                        ns.FormatMoney(inv.realizedProfit or 0, true),
-                        0.75, 0.8, 0.88, rc[1], rc[2], rc[3]
-                    )
-                end
-                GameTooltip:Show()
-            end)
-            row:SetScript("OnLeave", function()
-                GameTooltip:Hide()
-            end)
-
-            row:Show()
         end
 
-        scrollChild:SetHeight(math.max(1, #items * rowHeight))
+        scrollChild:SetHeight(math.max(1, visualIdx * rowHeight))
     else
         local soldList = profile.soldHistory or {}
         for idx, rec in ipairs(soldList) do
@@ -351,7 +490,36 @@ local function RefreshUI()
             mainFrame.deleteSoldBtn:Hide()
         end
         mainFrame.portfolioHint:Show()
-    elseif selectedItemID == nil then
+    elseif selectedGroupItemID ~= nil and selectedLotKey == nil then
+        -- Combined averaged graph across ALL lots of this item
+        local combined = ns.GetCombinedItemMetrics(selectedGroupItemID)
+        if combined then
+            mainFrame.graph:SetData(
+                string.format("%s (%d Lots, x%d) — Averaged Price vs. Break-Even", combined.name or ("Item #" .. selectedGroupItemID), combined.lotCount, combined.totalQty),
+                combined.historyPoints,
+                combined.breakEvenUnit,
+                {
+                    refLabel = "Avg Break-Even (unit):",
+                    purchaseBase = combined.avgBuyUnit,
+                    listingFee = combined.feePerUnit,
+                    includeAHCut = ns.IsAHCutEnabled(),
+                }
+            )
+            local nc = combined.totalNetProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+            mainFrame.portfolioHint:SetText(string.format(
+                "Combined (%d lots, x%d)  |  Avg Buy: %s  |  Net P&L: %s%s (%+.1f%%)|r  —  Select a lot to edit or sell.",
+                combined.lotCount,
+                combined.totalQty,
+                ns.FormatMoneyShort(combined.avgBuyUnit),
+                nc,
+                ns.FormatMoney(combined.totalNetProfit, true),
+                combined.roiPct
+            ))
+        end
+        mainFrame.editorPanel:Hide()
+        mainFrame.deleteSoldBtn:Hide()
+        mainFrame.portfolioHint:Show()
+    elseif selectedLotKey == nil then
         -- Portfolio graph: Total Wealth (Open Holdings + Realized Cash)
         local points = {}
         for _, snap in ipairs(profile.portfolioHistory) do
@@ -368,7 +536,7 @@ local function RefreshUI()
         mainFrame.portfolioHint:SetText("Select an investment on the left to view its graph, edit prices, or record a sale.")
         mainFrame.portfolioHint:Show()
     else
-        local inv = profile.investments[selectedItemID]
+        local inv = profile.investments[selectedLotKey]
         local qty = inv.quantity or 1
         local _, _, _, listingFee, _, netProfit, itemRoiPct, breakEvenUnit = ns.GetInvestmentMetrics(inv)
         local feePerUnit = qty > 0 and math.floor((listingFee / qty) + 0.5) or 0
@@ -548,7 +716,8 @@ local function BuildMainFrame()
     f.portfolioBtn = CreateStyledButton(sidebar, 208, 26, "All Investments (Portfolio)")
     f.portfolioBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
     f.portfolioBtn:SetScript("OnClick", function()
-        selectedItemID = nil
+        selectedLotKey = nil
+        selectedGroupItemID = nil
         RefreshUI()
     end)
 
@@ -605,7 +774,7 @@ local function BuildMainFrame()
     local saveBtn = CreateStyledButton(editor, 46, 24, "Save")
     saveBtn:SetPoint("LEFT", f.editFeeBox, "RIGHT", 6, 0)
     saveBtn:SetScript("OnClick", function()
-        if not selectedItemID then return end
+        if not selectedLotKey then return end
         local copper = ns.ParseMoneyInput(f.editPriceBox:GetText())
         local qty = tonumber(f.editQtyBox:GetText())
         local feeText = f.editFeeBox:GetText()
@@ -618,7 +787,7 @@ local function BuildMainFrame()
             print("|cfff05c5c[ForeverInvest]|r Invalid listing fee format. Use e.g. '1g 20s' or '0'.")
             return
         end
-        ns.UpdateInvestment(selectedItemID, copper, qty, feeCopper)
+        ns.UpdateInvestment(selectedLotKey, copper, qty, feeCopper)
         f.editPriceBox:ClearFocus()
         f.editQtyBox:ClearFocus()
         f.editFeeBox:ClearFocus()
@@ -628,17 +797,17 @@ local function BuildMainFrame()
     sellBtn:SetPoint("LEFT", saveBtn, "RIGHT", 6, 0)
     sellBtn.label:SetTextColor(0.24, 0.90, 0.56)
     sellBtn:SetScript("OnClick", function()
-        if not selectedItemID then return end
-        ShowRecordSalePopup(selectedItemID)
+        if not selectedLotKey then return end
+        ShowRecordSalePopup(selectedLotKey)
     end)
 
     local delBtn = CreateStyledButton(editor, 54, 24, "Remove")
     delBtn:SetPoint("BOTTOMRIGHT", editor, "BOTTOMRIGHT", -8, 10)
     delBtn.label:SetTextColor(1.0, 0.45, 0.45)
     delBtn:SetScript("OnClick", function()
-        if not selectedItemID then return end
-        ns.RemoveInvestment(selectedItemID)
-        selectedItemID = nil
+        if not selectedLotKey then return end
+        ns.RemoveInvestment(selectedLotKey)
+        selectedLotKey = nil
         RefreshUI()
     end)
 
@@ -795,7 +964,7 @@ local function BuildMainFrame()
         local copper = priceText ~= "" and ns.ParseMoneyInput(priceText) or nil
         local isManual = copper ~= nil
 
-        local ok, err = ns.RecordPurchase(itemID, qty, copper, itemLink, isManual)
+        local ok, resultOrErr = ns.RecordPurchase(itemID, qty, copper, itemLink, isManual)
         if ok then
             suppressSuggest = true
             addItemBox:SetText("")
@@ -806,10 +975,12 @@ local function BuildMainFrame()
             suppressSuggest = false
             HideSuggestions()
             addItemBox:ClearFocus()
-            selectedItemID = itemID
+            expandedGroups[itemID] = true
+            selectedGroupItemID = nil
+            selectedLotKey = resultOrErr
             RefreshUI()
         else
-            print("|cfff05c5c[ForeverInvest]|r " .. tostring(err))
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(resultOrErr))
         end
     end
 
@@ -1172,7 +1343,7 @@ local function BuildSellPopup()
                 info.archived and " |cff8b95a5(Moved to Sold)|r" or ""
             ))
             if info.archived then
-                selectedItemID = nil
+                selectedLotKey = nil
             end
             p:Hide()
             RefreshUI()
@@ -1186,15 +1357,15 @@ local function BuildSellPopup()
     return p
 end
 
-ShowRecordSalePopup = function(itemID)
+ShowRecordSalePopup = function(lotKey)
     local profile = ns.GetProfile()
-    local inv = profile.investments[itemID]
+    local inv = profile.investments[lotKey]
     if not inv then return end
 
     local p = BuildSellPopup()
-    sellTargetItemID = itemID
+    sellTargetItemID = lotKey
     local currentUnit = ns.GetInvestmentMetrics(inv)
-    p.title:SetText("|cff4fd1c5Record Sale|r — " .. (inv.name or ("Item #" .. itemID)))
+    p.title:SetText("|cff4fd1c5Record Sale|r — " .. (inv.name or ("Item #" .. (inv.itemID or 0))))
     p.sub:SetText(string.format("Open quantity: x%d  |  Buy: %s ea", inv.quantity or 1, ns.FormatMoneyShort(inv.purchasePrice)))
     p.qtyBox:SetText("1")
     p.priceBox:SetText(ns.FormatMoneyInput(currentUnit))

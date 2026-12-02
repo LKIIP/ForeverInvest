@@ -319,7 +319,7 @@ local function InspectMailboxTake(mailIndex, attachIndex)
                     or math.max(0, (money or 0) + (consignment or 0) - (deposit or 0))
                 local unitPrice = math.floor((gross / qty) + 0.5)
 
-                local ok, info = ns.RecordSale(itemID, qty, unitPrice, {
+                local ok, info = ns.RecordSaleByItemID(itemID, qty, unitPrice, {
                     source = "ah",
                     explicitAHCut = consignment or 0,
                     refundedDeposit = deposit or 0,
@@ -350,8 +350,7 @@ local function InspectMailboxTake(mailIndex, attachIndex)
             local link = GetInboxItemLink(mailIndex, i)
             if link then
                 local itemID = ns.ExtractItemID(link)
-                local profile = ns.GetProfile()
-                if itemID and profile.investments[itemID] then
+                if itemID and ns.HasTrackedItem(itemID) then
                     local _, _, _, count = GetInboxItem(mailIndex, i)
                     local qty = math.max(1, tonumber(count) or 1)
                     local sig = string.format("RET:%d:%d:%d:%d:%s", mailIndex, i, itemID, qty, sender or "")
