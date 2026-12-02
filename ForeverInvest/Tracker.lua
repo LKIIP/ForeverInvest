@@ -126,8 +126,8 @@ local function HookClassicAH()
                     deposit = dep
                 end
             end
-            if deposit and ns.AddListingFee(itemID, deposit) then
-                PrintTrackedListingFee(itemID, deposit)
+            if deposit and ns.RecordPendingListing(itemID, (stackSize or count or 1) * (numStacks or 1), deposit) then
+                -- Deposit is held as pending until the auction sells (refunded) or returns unsold (lost fee)
             end
         end)
     end
@@ -209,8 +209,8 @@ local function HookModernAH()
             end
             if type(C_AuctionHouse.CalculateCommodityDeposit) == "function" then
                 local ok, deposit = pcall(C_AuctionHouse.CalculateCommodityDeposit, itemID, duration, quantity or 1)
-                if ok and deposit and deposit > 0 and ns.AddListingFee(itemID, deposit) then
-                    PrintTrackedListingFee(itemID, deposit)
+                if ok and deposit and deposit > 0 then
+                    ns.RecordPendingListing(itemID, quantity or 1, deposit)
                 end
             end
         end)
@@ -227,8 +227,8 @@ local function HookModernAH()
             end
             if type(C_AuctionHouse.CalculateItemDeposit) == "function" then
                 local ok, deposit = pcall(C_AuctionHouse.CalculateItemDeposit, itemLocation, duration, quantity or 1)
-                if ok and deposit and deposit > 0 and ns.AddListingFee(itemID, deposit) then
-                    PrintTrackedListingFee(itemID, deposit)
+                if ok and deposit and deposit > 0 then
+                    ns.RecordPendingListing(itemID, quantity or 1, deposit)
                 end
             end
         end)
@@ -250,15 +250,161 @@ local function HookModernAH()
     end)
 end
 
+--------------------------------------------------------------------------------
+-- Mailbox Hooks: Auto-Record AH Sales & Lost Fees on Returned Unsold Auctions
+--------------------------------------------------------------------------------
+
+local processedMailKeys = {}
+
+local function IsAuctionReturnSubject(subject)
+    if type(subject) ~= "string" or subject == "" then
+        return false
+    end
+    local patterns = {}
+    if type(AUCTION_EXPIRED_MAIL_SUBJECT) == "string" then
+        table.insert(patterns, AUCTION_EXPIRED_MAIL_SUBJECT:gsub("%%s", ".*"))
+    end
+    if type(AUCTION_REMOVED_MAIL_SUBJECT) == "string" then
+        table.insert(patterns, AUCTION_REMOVED_MAIL_SUBJECT:gsub("%%s", ".*"))
+    end
+    for _, pat in ipairs(patterns) do
+        if subject:match(pat) then
+            return true
+        end
+    end
+    local lower = subject:lower()
+    return lower:find("auction expired", 1, true) ~= nil
+        or lower:find("auction cancel", 1, true) ~= nil
+end
+
+local function EstimateFallbackDeposit(itemID, qty)
+    local sellPrice = 0
+    if C_Item and C_Item.GetItemInfo then
+        sellPrice = select(11, C_Item.GetItemInfo(itemID)) or 0
+    elseif GetItemInfo then
+        sellPrice = select(11, GetItemInfo(itemID)) or 0
+    end
+    if sellPrice <= 0 then
+        return 0
+    end
+    -- Standard 24h deposit fallback (30% of vendor sell price, min 1s)
+    return math.max(100, math.floor(sellPrice * 0.30 * math.max(1, qty) + 0.5))
+end
+
+local function InspectMailboxTake(mailIndex, attachIndex)
+    if not IsAutoTrackEnabled() or not mailIndex or not GetInboxHeaderInfo then
+        return
+    end
+
+    local _, _, sender, subject, money, _, _, hasItem = GetInboxHeaderInfo(mailIndex)
+    if not subject then
+        return
+    end
+
+    -- 1. Successful AH Sale mail
+    if type(GetInboxInvoiceInfo) == "function" then
+        local invoiceType, itemName, _, bid, buyout, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(mailIndex)
+        if invoiceType == "seller" and itemName then
+            local itemID = ns.FindTrackedItemByName(itemName)
+            if itemID then
+                local sig = string.format("SALE:%d:%s:%d:%d", mailIndex, itemName, money or 0, count or 1)
+                if processedMailKeys[sig] then
+                    return
+                end
+                processedMailKeys[sig] = true
+
+                local qty = math.max(1, tonumber(count) or 1)
+                local gross = (buyout and buyout > 0 and buyout)
+                    or (bid and bid > 0 and bid)
+                    or math.max(0, (money or 0) + (consignment or 0) - (deposit or 0))
+                local unitPrice = math.floor((gross / qty) + 0.5)
+
+                local ok, info = ns.RecordSale(itemID, qty, unitPrice, {
+                    source = "ah",
+                    explicitAHCut = consignment or 0,
+                    refundedDeposit = deposit or 0,
+                })
+                if ok and info then
+                    local name, link = ns.GetItemInfoSafe(itemID)
+                    local pColor = info.saleProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                    print(string.format(
+                        "|cff4fd1c5[ForeverInvest]|r Sold %dx %s @ %s ea — Realized: %s%s|r%s",
+                        info.qty,
+                        link or name or ("Item #" .. itemID),
+                        ns.FormatMoney(unitPrice),
+                        pColor,
+                        ns.FormatMoney(info.saleProfit, true),
+                        info.archived and " |cff8b95a5(Moved to Sold)|r" or ""
+                    ))
+                end
+                return
+            end
+        end
+    end
+
+    -- 2. Expired or Canceled AH return mail -> lock lost deposit into listingFee
+    if hasItem and hasItem > 0 and IsAuctionReturnSubject(subject) and GetInboxItemLink then
+        local startIdx = attachIndex or 1
+        local endIdx = attachIndex or (ATTACHMENTS_MAX_RECEIVE or 12)
+        for i = startIdx, endIdx do
+            local link = GetInboxItemLink(mailIndex, i)
+            if link then
+                local itemID = ns.ExtractItemID(link)
+                local profile = ns.GetProfile()
+                if itemID and profile.investments[itemID] then
+                    local _, _, _, count = GetInboxItem(mailIndex, i)
+                    local qty = math.max(1, tonumber(count) or 1)
+                    local sig = string.format("RET:%d:%d:%d:%d:%s", mailIndex, i, itemID, qty, sender or "")
+                    if not processedMailKeys[sig] then
+                        processedMailKeys[sig] = true
+                        local fallback = EstimateFallbackDeposit(itemID, qty)
+                        local recorded, lostFee = ns.RecordReturnedListing(itemID, qty, fallback)
+                        if recorded and lostFee > 0 then
+                            print(string.format(
+                                "|cff4fd1c5[ForeverInvest]|r Returned unsold %dx %s — added %s lost listing fee.",
+                                qty,
+                                link,
+                                ns.FormatMoney(lostFee)
+                            ))
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function HookMailbox()
+    if type(TakeInboxMoney) == "function" then
+        hooksecurefunc("TakeInboxMoney", function(mailIndex)
+            InspectMailboxTake(mailIndex, nil)
+        end)
+    end
+    if type(TakeInboxItem) == "function" then
+        hooksecurefunc("TakeInboxItem", function(mailIndex, attachIndex)
+            InspectMailboxTake(mailIndex, attachIndex)
+        end)
+    end
+    if type(AutoLootMailItem) == "function" then
+        hooksecurefunc("AutoLootMailItem", function(mailIndex)
+            InspectMailboxTake(mailIndex, nil)
+        end)
+    end
+end
+
 function ns.InitTracker()
     HookClassicAH()
     HookModernAH()
+    HookMailbox()
 
-    local closeFrame = CreateFrame("Frame")
-    closeFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
-    closeFrame:SetScript("OnEvent", function(_, event)
+    local eventFrame = CreateFrame("Frame")
+    eventFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
+    eventFrame:RegisterEvent("MAIL_CLOSED")
+    eventFrame:SetScript("OnEvent", function(_, event)
         if event == "AUCTION_HOUSE_CLOSED" then
             FlushSessionPurchases()
+        elseif event == "MAIL_CLOSED" then
+            processedMailKeys = {}
         end
     end)
 end

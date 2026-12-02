@@ -6,7 +6,10 @@ local _, ns = ...
 
 local mainFrame = nil
 local selectedItemID = nil -- nil = Portfolio overview; number = specific itemID
+local sidebarMode = "active" -- "active" | "sold"
+local selectedSoldIndex = nil
 local rowPool = {}
+local ShowRecordSalePopup -- forward declaration
 
 local function StyleBackdrop(frame, bgR, bgG, bgB, bgA, borderR, borderG, borderB)
     frame:SetBackdrop({
@@ -76,18 +79,16 @@ local function RefreshUI()
     local profile = ns.GetProfile()
 
     -- 1. Header summary
-    local totalValue, totalCost, profit, roiPct, _, totalListingFees = ns.GetPortfolioTotals()
-    local profitColor = profit >= 0 and "|cff3ddc84" or "|cfff05c5c"
-    local feeNote = totalListingFees and totalListingFees > 0
-        and string.format(" (incl. %s fees)", ns.FormatMoneyShort(totalListingFees))
-        or ""
+    local totalWealth, totalCostBasis, totalProfit, roiPct, _, totalListingFees, _, _, _, unrealizedProfit, realizedProfit = ns.GetPortfolioTotals()
+    local unColor = unrealizedProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+    local reColor = realizedProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
     mainFrame.summaryText:SetText(string.format(
-        "Portfolio: %s   |cff667085|||r   Cost%s: %s   |cff667085|||r   Net P&L: %s%s (%.1f%%)|r",
-        ns.FormatMoney(totalValue),
-        feeNote,
-        ns.FormatMoney(totalCost),
-        profitColor,
-        ns.FormatMoney(profit, true),
+        "Wealth: %s   |cff667085|||r   Unrealized: %s%s|r   |cff667085|||r   Realized: %s%s|r   |cff667085|||r   Total ROI: %+.1f%%",
+        ns.FormatMoney(totalWealth),
+        unColor,
+        ns.FormatMoney(unrealizedProfit, true),
+        reColor,
+        ns.FormatMoney(realizedProfit, true),
         roiPct
     ))
 
@@ -97,17 +98,25 @@ local function RefreshUI()
         mainFrame.statusText:SetText("|cfff05c5cAuctionator Not Found|r")
     end
 
-    -- 2. Left sidebar list
-    local items = {}
-    for itemID, inv in pairs(profile.investments) do
-        table.insert(items, inv)
+    -- 2. Sidebar mode tabs (Active vs Sold History)
+    local soldCount = #(profile.soldHistory or {})
+    mainFrame.soldTabBtn.label:SetText(string.format("Sold (%d)", soldCount))
+    if sidebarMode == "active" then
+        mainFrame.activeTabBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+        mainFrame.activeTabBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
+        mainFrame.soldTabBtn:SetBackdropBorderColor(0.25, 0.28, 0.36, 1)
+        mainFrame.soldTabBtn:SetBackdropColor(0.11, 0.13, 0.18, 1)
+        mainFrame.portfolioBtn:Show()
+    else
+        mainFrame.soldTabBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+        mainFrame.soldTabBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
+        mainFrame.activeTabBtn:SetBackdropBorderColor(0.25, 0.28, 0.36, 1)
+        mainFrame.activeTabBtn:SetBackdropColor(0.11, 0.13, 0.18, 1)
+        mainFrame.portfolioBtn:Hide()
     end
-    table.sort(items, function(a, b)
-        return (a.name or "") < (b.name or "")
-    end)
 
     -- Highlight Portfolio Overview button if selectedItemID == nil
-    if selectedItemID == nil then
+    if sidebarMode == "active" and selectedItemID == nil then
         mainFrame.portfolioBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
         mainFrame.portfolioBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
     else
@@ -115,9 +124,12 @@ local function RefreshUI()
         mainFrame.portfolioBtn:SetBackdropColor(0.12, 0.14, 0.19, 1)
     end
 
-    -- Reset if selected item was deleted
+    -- Reset stale selections
     if selectedItemID and not profile.investments[selectedItemID] then
         selectedItemID = nil
+    end
+    if selectedSoldIndex and not (profile.soldHistory and profile.soldHistory[selectedSoldIndex]) then
+        selectedSoldIndex = nil
     end
 
     for _, row in ipairs(rowPool) do
@@ -126,111 +138,234 @@ local function RefreshUI()
 
     local scrollChild = mainFrame.listScrollChild
     local rowHeight = 42
-    for idx, inv in ipairs(items) do
-        local row = rowPool[idx]
-        if not row then
-            row = CreateFrame("Button", nil, scrollChild, "BackdropTemplate")
-            row:SetHeight(rowHeight - 4)
-            StyleBackdrop(row, 0.11, 0.13, 0.18, 1, 0.22, 0.25, 0.33)
 
-            row.icon = row:CreateTexture(nil, "ARTWORK")
-            row.icon:SetSize(26, 26)
-            row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
-
-            row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            row.nameText:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
-            row.nameText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-            row.nameText:SetJustifyH("LEFT")
-            row.nameText:SetWordWrap(false)
-
-            row.subText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            row.subText:SetPoint("BOTTOMLEFT", row.icon, "BOTTOMRIGHT", 6, 1)
-            row.subText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-            row.subText:SetJustifyH("LEFT")
-
-            rowPool[idx] = row
+    if sidebarMode == "active" then
+        local items = {}
+        for _, inv in pairs(profile.investments) do
+            table.insert(items, inv)
         end
-
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((idx - 1) * rowHeight))
-        row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
-
-        row.icon:SetTexture(inv.icon or 134400)
-        row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", inv.name or ("Item #" .. inv.itemID), inv.quantity or 1))
-
-        local currentUnit, _, purchaseTotal, listingFee, _, netProfit, itemRoiPct = ns.GetInvestmentMetrics(inv)
-        local pctStr = "|cff888888--|r"
-        if (purchaseTotal + listingFee) > 0 then
-            local c = itemRoiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
-            pctStr = string.format("%s%+.1f%%|r", c, itemRoiPct)
-        end
-        local charTag = inv.addedBy and ("  |cff667085-|r " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
-        row.subText:SetText(string.format("%s  %s%s", ns.FormatMoneyShort(currentUnit), pctStr, charTag))
-        row.subText:SetWordWrap(false)
-
-        if selectedItemID == inv.itemID then
-            row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-            row:SetBackdropColor(0.15, 0.22, 0.28, 1)
-        else
-            row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
-            row:SetBackdropColor(0.11, 0.13, 0.18, 1)
-        end
-
-        row:SetScript("OnClick", function()
-            selectedItemID = inv.itemID
-            RefreshUI()
+        table.sort(items, function(a, b)
+            return (a.name or "") < (b.name or "")
         end)
 
-        row:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:ClearLines()
-            GameTooltip:AddLine(inv.link or inv.name or ("Item #" .. inv.itemID), 1, 1, 1)
-            GameTooltip:AddDoubleLine("Added by:", ns.FormatCharacterName(inv.addedBy, inv.addedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
-            if inv.lastListedBy then
-                GameTooltip:AddDoubleLine("Last listed by:", ns.FormatCharacterName(inv.lastListedBy, inv.lastListedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
+        for idx, inv in ipairs(items) do
+            local row = rowPool[idx]
+            if not row then
+                row = CreateFrame("Button", nil, scrollChild, "BackdropTemplate")
+                row:SetHeight(rowHeight - 4)
+                StyleBackdrop(row, 0.11, 0.13, 0.18, 1, 0.22, 0.25, 0.33)
+
+                row.icon = row:CreateTexture(nil, "ARTWORK")
+                row.icon:SetSize(26, 26)
+                row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
+
+                row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+                row.nameText:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
+                row.nameText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+                row.nameText:SetJustifyH("LEFT")
+                row.nameText:SetWordWrap(false)
+
+                row.subText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                row.subText:SetPoint("BOTTOMLEFT", row.icon, "BOTTOMRIGHT", 6, 1)
+                row.subText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+                row.subText:SetJustifyH("LEFT")
+                row.subText:SetWordWrap(false)
+
+                rowPool[idx] = row
             end
-            if inv.characters then
-                local contrib = {}
-                for cName, cInfo in pairs(inv.characters) do
-                    table.insert(contrib, string.format("%s (x%d)", ns.FormatCharacterName(cName, cInfo.class), cInfo.qty or 0))
+
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((idx - 1) * rowHeight))
+            row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
+
+            row.icon:SetTexture(inv.icon or 134400)
+            row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", inv.name or ("Item #" .. inv.itemID), inv.quantity or 1))
+
+            local currentUnit, _, purchaseTotal, listingFee, _, netProfit, itemRoiPct = ns.GetInvestmentMetrics(inv)
+            local pctStr = "|cff888888--|r"
+            if (purchaseTotal + listingFee) > 0 then
+                local c = itemRoiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                pctStr = string.format("%s%+.1f%%|r", c, itemRoiPct)
+            end
+            local charTag = inv.addedBy and ("  |cff667085-|r " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
+            row.subText:SetText(string.format("%s  %s%s", ns.FormatMoneyShort(currentUnit), pctStr, charTag))
+
+            if selectedItemID == inv.itemID then
+                row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+                row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+            else
+                row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
+                row:SetBackdropColor(0.11, 0.13, 0.18, 1)
+            end
+
+            row:SetScript("OnClick", function()
+                selectedItemID = inv.itemID
+                RefreshUI()
+            end)
+
+            row:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:ClearLines()
+                GameTooltip:AddLine(inv.link or inv.name or ("Item #" .. inv.itemID), 1, 1, 1)
+                GameTooltip:AddDoubleLine("Added by:", ns.FormatCharacterName(inv.addedBy, inv.addedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
+                if inv.lastListedBy then
+                    GameTooltip:AddDoubleLine("Last listed by:", ns.FormatCharacterName(inv.lastListedBy, inv.lastListedByClass), 0.75, 0.8, 0.88, 1, 1, 1)
                 end
-                if #contrib > 1 then
-                    table.sort(contrib)
-                    GameTooltip:AddDoubleLine("Bought on:", table.concat(contrib, ", "), 0.75, 0.8, 0.88, 1, 1, 1)
+                if inv.characters then
+                    local contrib = {}
+                    for cName, cInfo in pairs(inv.characters) do
+                        table.insert(contrib, string.format("%s (x%d)", ns.FormatCharacterName(cName, cInfo.class), cInfo.qty or 0))
+                    end
+                    if #contrib > 1 then
+                        table.sort(contrib)
+                        GameTooltip:AddDoubleLine("Bought on:", table.concat(contrib, ", "), 0.75, 0.8, 0.88, 1, 1, 1)
+                    end
                 end
-            end
-            GameTooltip:AddDoubleLine("Buy (unit):", ns.FormatMoney(inv.purchasePrice), 0.75, 0.8, 0.88, 1, 1, 1)
-            if listingFee > 0 then
-                GameTooltip:AddDoubleLine("Listing Fees:", ns.FormatMoney(listingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
-            end
-            local nc = netProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
-            GameTooltip:AddDoubleLine("Net Profit:", string.format("%s (%+.1f%%)", ns.FormatMoney(netProfit, true), itemRoiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
-            GameTooltip:Show()
-        end)
-        row:SetScript("OnLeave", function()
-            GameTooltip:Hide()
-        end)
+                GameTooltip:AddDoubleLine("Buy (unit):", ns.FormatMoney(inv.purchasePrice), 0.75, 0.8, 0.88, 1, 1, 1)
+                if listingFee > 0 then
+                    GameTooltip:AddDoubleLine("Lost List Fees:", ns.FormatMoney(listingFee), 0.75, 0.8, 0.88, 1, 0.78, 0.45)
+                end
+                local nc = netProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                GameTooltip:AddDoubleLine("Unrealized P&L:", string.format("%s (%+.1f%%)", ns.FormatMoney(netProfit, true), itemRoiPct), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
+                if inv.totalSoldQty and inv.totalSoldQty > 0 then
+                    local rc = (inv.realizedProfit or 0) >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                    GameTooltip:AddDoubleLine(
+                        string.format("Realized (%d sold):", inv.totalSoldQty),
+                        ns.FormatMoney(inv.realizedProfit or 0, true),
+                        0.75, 0.8, 0.88, rc[1], rc[2], rc[3]
+                    )
+                end
+                GameTooltip:Show()
+            end)
+            row:SetScript("OnLeave", function()
+                GameTooltip:Hide()
+            end)
 
-        row:Show()
+            row:Show()
+        end
+
+        scrollChild:SetHeight(math.max(1, #items * rowHeight))
+    else
+        local soldList = profile.soldHistory or {}
+        for idx, rec in ipairs(soldList) do
+            local row = rowPool[idx]
+            if not row then
+                row = CreateFrame("Button", nil, scrollChild, "BackdropTemplate")
+                row:SetHeight(rowHeight - 4)
+                StyleBackdrop(row, 0.11, 0.13, 0.18, 1, 0.22, 0.25, 0.33)
+
+                row.icon = row:CreateTexture(nil, "ARTWORK")
+                row.icon:SetSize(26, 26)
+                row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
+
+                row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+                row.nameText:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, -1)
+                row.nameText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+                row.nameText:SetJustifyH("LEFT")
+                row.nameText:SetWordWrap(false)
+
+                row.subText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                row.subText:SetPoint("BOTTOMLEFT", row.icon, "BOTTOMRIGHT", 6, 1)
+                row.subText:SetPoint("RIGHT", row, "RIGHT", -6, 0)
+                row.subText:SetJustifyH("LEFT")
+                row.subText:SetWordWrap(false)
+
+                rowPool[idx] = row
+            end
+
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((idx - 1) * rowHeight))
+            row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
+
+            row.icon:SetTexture(rec.icon or 134400)
+            row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", rec.name or ("Item #" .. (rec.itemID or 0)), rec.totalSoldQty or 0))
+
+            local p = rec.realizedProfit or 0
+            local c = p >= 0 and "|cff3ddc84" or "|cfff05c5c"
+            row.subText:SetText(string.format("%s%s (%+.1f%%)|r  |cff8b95a5%s|r", c, ns.FormatMoneyShort(p), rec.roiPct or 0, date("%m/%d", rec.closedAt or time())))
+
+            if selectedSoldIndex == idx then
+                row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
+                row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+            else
+                row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
+                row:SetBackdropColor(0.11, 0.13, 0.18, 1)
+            end
+
+            row:SetScript("OnClick", function()
+                selectedSoldIndex = idx
+                RefreshUI()
+            end)
+
+            row:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:ClearLines()
+                GameTooltip:AddLine((rec.link or rec.name or "Sold Item") .. " (Closed)", 1, 1, 1)
+                GameTooltip:AddDoubleLine("Sold Qty:", tostring(rec.totalSoldQty or 0), 0.75, 0.8, 0.88, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Total Proceeds:", ns.FormatMoney(rec.realizedProceeds), 0.75, 0.8, 0.88, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Total Cost+Fees:", ns.FormatMoney(rec.realizedCost), 0.75, 0.8, 0.88, 1, 1, 1)
+                local nc = p >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                GameTooltip:AddDoubleLine("Realized Profit:", string.format("%s (%+.1f%%)", ns.FormatMoney(p, true), rec.roiPct or 0), 0.75, 0.8, 0.88, nc[1], nc[2], nc[3])
+                GameTooltip:AddDoubleLine("Closed:", date("%Y-%m-%d %H:%M", rec.closedAt or time()), 0.75, 0.8, 0.88, 0.8, 0.85, 0.9)
+                GameTooltip:Show()
+            end)
+            row:SetScript("OnLeave", function()
+                GameTooltip:Hide()
+            end)
+
+            row:Show()
+        end
+
+        scrollChild:SetHeight(math.max(1, #soldList * rowHeight))
     end
 
-    scrollChild:SetHeight(math.max(1, #items * rowHeight))
-
     -- 3. Graph & Editor panel
-    if selectedItemID == nil then
-        -- Portfolio graph
+    if sidebarMode == "sold" then
         local points = {}
         for _, snap in ipairs(profile.portfolioHistory) do
             table.insert(points, { t = snap.t, value = snap.value })
         end
-        local portfolioBreakEven = ns.IsAHCutEnabled() and math.floor((totalCost / 0.95) + 0.5) or totalCost
-        mainFrame.graph:SetData("Total Portfolio Value vs. Break-Even", points, portfolioBreakEven, {
-            refLabel = "Break-Even:",
-            purchaseBase = totalCost - (totalListingFees or 0),
+        mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
+            refLabel = "Total Cost Basis:",
+            purchaseBase = totalCostBasis - (totalListingFees or 0),
             listingFee = totalListingFees or 0,
-            includeAHCut = ns.IsAHCutEnabled(),
+            includeAHCut = false,
         })
         mainFrame.editorPanel:Hide()
+        if selectedSoldIndex and profile.soldHistory[selectedSoldIndex] then
+            local rec = profile.soldHistory[selectedSoldIndex]
+            local p = rec.realizedProfit or 0
+            local c = p >= 0 and "|cff3ddc84" or "|cfff05c5c"
+            mainFrame.portfolioHint:SetText(string.format(
+                "Closed Trade: %s (x%d)  |  Realized: %s%s (%+.1f%%)|r  |  Closed %s",
+                rec.name or "Item",
+                rec.totalSoldQty or 0,
+                c,
+                ns.FormatMoney(p, true),
+                rec.roiPct or 0,
+                date("%Y-%m-%d", rec.closedAt or time())
+            ))
+            mainFrame.deleteSoldBtn:Show()
+        else
+            mainFrame.portfolioHint:SetText("Select a completed trade on the left to inspect its realized profit.")
+            mainFrame.deleteSoldBtn:Hide()
+        end
+        mainFrame.portfolioHint:Show()
+    elseif selectedItemID == nil then
+        -- Portfolio graph: Total Wealth (Open Holdings + Realized Cash)
+        local points = {}
+        for _, snap in ipairs(profile.portfolioHistory) do
+            table.insert(points, { t = snap.t, value = snap.value })
+        end
+        mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
+            refLabel = "Total Cost Basis:",
+            purchaseBase = totalCostBasis - (totalListingFees or 0),
+            listingFee = totalListingFees or 0,
+            includeAHCut = false,
+        })
+        mainFrame.editorPanel:Hide()
+        mainFrame.deleteSoldBtn:Hide()
+        mainFrame.portfolioHint:SetText("Select an investment on the left to view its graph, edit prices, or record a sale.")
         mainFrame.portfolioHint:Show()
     else
         local inv = profile.investments[selectedItemID]
@@ -253,6 +388,7 @@ local function RefreshUI()
             }
         )
         mainFrame.portfolioHint:Hide()
+        mainFrame.deleteSoldBtn:Hide()
         mainFrame.editorPanel:Show()
 
         local byStr = inv.addedBy and ("  |cff8b95a5by|r " .. ns.FormatCharacterName(inv.addedBy, inv.addedByClass)) or ""
@@ -263,11 +399,15 @@ local function RefreshUI()
             byStr
         ))
         local netColor = netProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+        local realNote = (inv.totalSoldQty and inv.totalSoldQty > 0)
+            and string.format("  |cff8b95a5(Realized: %s)|r", ns.FormatMoney(inv.realizedProfit or 0, true))
+            or ""
         mainFrame.editNetText:SetText(string.format(
-            "Net Profit: %s%s (%+.1f%%)|r",
+            "Net: %s%s (%+.1f%%)|r%s",
             netColor,
             ns.FormatMoney(netProfit, true),
-            itemRoiPct
+            itemRoiPct,
+            realNote
         ))
         if not mainFrame.editPriceBox:HasFocus() then
             mainFrame.editPriceBox:SetText(ns.FormatMoneyInput(inv.purchasePrice))
@@ -390,15 +530,30 @@ local function BuildMainFrame()
     sidebar:SetWidth(220)
     StyleBackdrop(sidebar, 0.09, 0.10, 0.14, 1, 0.22, 0.25, 0.33)
 
-    f.portfolioBtn = CreateStyledButton(sidebar, 208, 28, "All Investments (Portfolio)")
-    f.portfolioBtn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 6, -6)
+    -- Sidebar Tabs: Active | Sold
+    f.activeTabBtn = CreateStyledButton(sidebar, 101, 24, "Active")
+    f.activeTabBtn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 6, -6)
+    f.activeTabBtn:SetScript("OnClick", function()
+        sidebarMode = "active"
+        RefreshUI()
+    end)
+
+    f.soldTabBtn = CreateStyledButton(sidebar, 101, 24, "Sold (0)")
+    f.soldTabBtn:SetPoint("LEFT", f.activeTabBtn, "RIGHT", 6, 0)
+    f.soldTabBtn:SetScript("OnClick", function()
+        sidebarMode = "sold"
+        RefreshUI()
+    end)
+
+    f.portfolioBtn = CreateStyledButton(sidebar, 208, 26, "All Investments (Portfolio)")
+    f.portfolioBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
     f.portfolioBtn:SetScript("OnClick", function()
         selectedItemID = nil
         RefreshUI()
     end)
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, sidebar, "UIPanelScrollFrameTemplate")
-    scrollFrame:SetPoint("TOPLEFT", f.portfolioBtn, "BOTTOMLEFT", 0, -8)
+    scrollFrame:SetPoint("TOPLEFT", f.portfolioBtn, "BOTTOMLEFT", 0, -6)
     scrollFrame:SetPoint("BOTTOMRIGHT", sidebar, "BOTTOMRIGHT", -24, 6)
 
     local scrollChild = CreateFrame("Frame", nil, scrollFrame)
@@ -430,25 +585,25 @@ local function BuildMainFrame()
     priceLbl:SetPoint("BOTTOMLEFT", editor, "BOTTOMLEFT", 10, 14)
     priceLbl:SetText("Buy:")
 
-    f.editPriceBox = CreateStyledEditBox(editor, 88, 24, "12g 50s")
+    f.editPriceBox = CreateStyledEditBox(editor, 74, 24, "12g 50s")
     f.editPriceBox:SetPoint("LEFT", priceLbl, "RIGHT", 4, 0)
 
     local qtyLbl = editor:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    qtyLbl:SetPoint("LEFT", f.editPriceBox, "RIGHT", 8, 0)
+    qtyLbl:SetPoint("LEFT", f.editPriceBox, "RIGHT", 6, 0)
     qtyLbl:SetText("Qty:")
 
-    f.editQtyBox = CreateStyledEditBox(editor, 40, 24, "1")
+    f.editQtyBox = CreateStyledEditBox(editor, 36, 24, "1")
     f.editQtyBox:SetPoint("LEFT", qtyLbl, "RIGHT", 4, 0)
 
     local feeLbl = editor:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    feeLbl:SetPoint("LEFT", f.editQtyBox, "RIGHT", 8, 0)
-    feeLbl:SetText("List Fee:")
+    feeLbl:SetPoint("LEFT", f.editQtyBox, "RIGHT", 6, 0)
+    feeLbl:SetText("Fee:")
 
-    f.editFeeBox = CreateStyledEditBox(editor, 82, 24, "0g")
+    f.editFeeBox = CreateStyledEditBox(editor, 68, 24, "0g")
     f.editFeeBox:SetPoint("LEFT", feeLbl, "RIGHT", 4, 0)
 
-    local saveBtn = CreateStyledButton(editor, 52, 24, "Save")
-    saveBtn:SetPoint("LEFT", f.editFeeBox, "RIGHT", 8, 0)
+    local saveBtn = CreateStyledButton(editor, 46, 24, "Save")
+    saveBtn:SetPoint("LEFT", f.editFeeBox, "RIGHT", 6, 0)
     saveBtn:SetScript("OnClick", function()
         if not selectedItemID then return end
         local copper = ns.ParseMoneyInput(f.editPriceBox:GetText())
@@ -469,7 +624,15 @@ local function BuildMainFrame()
         f.editFeeBox:ClearFocus()
     end)
 
-    local delBtn = CreateStyledButton(editor, 58, 24, "Remove")
+    local sellBtn = CreateStyledButton(editor, 46, 24, "Sell")
+    sellBtn:SetPoint("LEFT", saveBtn, "RIGHT", 6, 0)
+    sellBtn.label:SetTextColor(0.24, 0.90, 0.56)
+    sellBtn:SetScript("OnClick", function()
+        if not selectedItemID then return end
+        ShowRecordSalePopup(selectedItemID)
+    end)
+
+    local delBtn = CreateStyledButton(editor, 54, 24, "Remove")
     delBtn:SetPoint("BOTTOMRIGHT", editor, "BOTTOMRIGHT", -8, 10)
     delBtn.label:SetTextColor(1.0, 0.45, 0.45)
     delBtn:SetScript("OnClick", function()
@@ -480,8 +643,20 @@ local function BuildMainFrame()
     end)
 
     f.portfolioHint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    f.portfolioHint:SetPoint("CENTER", editor, "CENTER", 0, 0)
-    f.portfolioHint:SetText("Select an investment on the left to view its graph or manually edit its purchase price.")
+    f.portfolioHint:SetPoint("CENTER", editor, "CENTER", 0, 6)
+    f.portfolioHint:SetText("Select an investment on the left to view its graph, edit prices, or record a sale.")
+
+    f.deleteSoldBtn = CreateStyledButton(f, 110, 22, "Remove Entry")
+    f.deleteSoldBtn:SetPoint("TOP", f.portfolioHint, "BOTTOM", 0, -6)
+    f.deleteSoldBtn.label:SetTextColor(1.0, 0.45, 0.45)
+    f.deleteSoldBtn:SetScript("OnClick", function()
+        if selectedSoldIndex then
+            ns.RemoveSoldHistory(selectedSoldIndex)
+            selectedSoldIndex = nil
+            RefreshUI()
+        end
+    end)
+    f.deleteSoldBtn:Hide()
 
     -- Bottom Bar: Quick Add Investment (supports Alt-click item, Item Name search, or Item ID)
     local addBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -862,6 +1037,169 @@ function ns.ShowPurchaseReviewPopup(purchases)
     p.scrollChild:SetHeight(math.max(1, #reviewItems * rowH))
     local desiredHeight = math.min(400, math.max(185, 118 + #reviewItems * rowH))
     p:SetHeight(desiredHeight)
+    p:Show()
+end
+
+--------------------------------------------------------------------------------
+-- Manual Record Sale Popup (Unit Price + Direct Trade No-5%-Cut Option)
+--------------------------------------------------------------------------------
+
+local sellPopup = nil
+local sellTargetItemID = nil
+
+local function BuildSellPopup()
+    if sellPopup then
+        return sellPopup
+    end
+
+    local p = CreateFrame("Frame", "ForeverInvestSellPopup", UIParent, "BackdropTemplate")
+    p:SetSize(350, 210)
+    p:SetPoint("CENTER")
+    p:SetMovable(true)
+    p:EnableMouse(true)
+    p:RegisterForDrag("LeftButton")
+    p:SetScript("OnDragStart", p.StartMoving)
+    p:SetScript("OnDragStop", p.StopMovingOrSizing)
+    p:SetFrameStrata("DIALOG")
+    StyleBackdrop(p, 0.08, 0.09, 0.13, 0.98, 0.31, 0.82, 0.77)
+
+    tinsert(UISpecialFrames, "ForeverInvestSellPopup")
+
+    p.title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    p.title:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -12)
+
+    p.sub = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    p.sub:SetPoint("TOPLEFT", p.title, "BOTTOMLEFT", 0, -4)
+
+    local closeBtn = CreateStyledButton(p, 24, 22, "X")
+    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -10)
+    closeBtn:SetScript("OnClick", function() p:Hide() end)
+
+    local qtyLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    qtyLbl:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -64)
+    qtyLbl:SetText("Qty Sold:")
+
+    p.qtyBox = CreateStyledEditBox(p, 64, 24, "1")
+    p.qtyBox:SetPoint("LEFT", qtyLbl, "RIGHT", 8, 0)
+
+    local priceLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    priceLbl:SetPoint("LEFT", p.qtyBox, "RIGHT", 12, 0)
+    priceLbl:SetText("Unit Price:")
+
+    p.priceBox = CreateStyledEditBox(p, 108, 24, "12g 50s")
+    p.priceBox:SetPoint("LEFT", priceLbl, "RIGHT", 6, 0)
+
+    p.directCheck = CreateFrame("CheckButton", nil, p, "UICheckButtonTemplate")
+    p.directCheck:SetSize(22, 22)
+    p.directCheck:SetPoint("TOPLEFT", qtyLbl, "BOTTOMLEFT", -2, -16)
+    local directLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    directLbl:SetPoint("LEFT", p.directCheck, "RIGHT", 4, 0)
+    directLbl:SetText("Direct Trade (no 5% AH cut)")
+    directLbl:SetTextColor(0.84, 0.88, 0.94)
+
+    p.previewText = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    p.previewText:SetPoint("TOPLEFT", p.directCheck, "BOTTOMLEFT", 2, -10)
+    p.previewText:SetPoint("RIGHT", p, "RIGHT", -14, 0)
+    p.previewText:SetJustifyH("LEFT")
+
+    local function UpdatePreview()
+        local profile = ns.GetProfile()
+        local inv = sellTargetItemID and profile.investments[sellTargetItemID]
+        if not inv then
+            p.previewText:SetText("")
+            return
+        end
+        local qty = math.floor(tonumber(p.qtyBox:GetText()) or 0)
+        local unitCopper = ns.ParseMoneyInput(p.priceBox:GetText())
+        if qty <= 0 or not unitCopper then
+            p.previewText:SetText("|cff888888Enter a valid quantity and unit price.|r")
+            return
+        end
+        local openQty = inv.quantity or 1
+        local actualQty = math.min(qty, openQty)
+        local frac = actualQty / openQty
+        local allocBuy = math.floor(((inv.purchasePrice or 0) * actualQty) + 0.5)
+        local allocFee = math.floor(((inv.listingFee or 0) * frac) + 0.5)
+        local gross = math.floor((unitCopper * actualQty) + 0.5)
+        local isDirect = p.directCheck:GetChecked() and true or false
+        local cut = (not isDirect and ns.IsAHCutEnabled()) and math.floor(gross * 0.05 + 0.5) or 0
+        local profit = (gross - cut) - allocBuy - allocFee
+        local col = profit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+        p.previewText:SetText(string.format(
+            "Est. Realized: %s%s|r  |cff8b95a5(Fee split: %s)|r",
+            col,
+            ns.FormatMoney(profit, true),
+            ns.FormatMoneyShort(allocFee)
+        ))
+    end
+
+    p.qtyBox:HookScript("OnTextChanged", UpdatePreview)
+    p.priceBox:HookScript("OnTextChanged", UpdatePreview)
+    p.directCheck:SetScript("OnClick", UpdatePreview)
+    p.UpdatePreview = UpdatePreview
+
+    local cancelBtn = CreateStyledButton(p, 74, 24, "Cancel")
+    cancelBtn:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -12, 12)
+    cancelBtn:SetScript("OnClick", function() p:Hide() end)
+
+    local confirmBtn = CreateStyledButton(p, 104, 24, "Record Sale")
+    confirmBtn:SetPoint("RIGHT", cancelBtn, "LEFT", -8, 0)
+    confirmBtn.label:SetTextColor(0.24, 0.90, 0.56)
+    confirmBtn:SetScript("OnClick", function()
+        if not sellTargetItemID then return end
+        local qty = math.floor(tonumber(p.qtyBox:GetText()) or 0)
+        local unitCopper = ns.ParseMoneyInput(p.priceBox:GetText())
+        if qty <= 0 then
+            print("|cfff05c5c[ForeverInvest]|r Enter a valid quantity sold.")
+            return
+        end
+        if not unitCopper then
+            print("|cfff05c5c[ForeverInvest]|r Invalid unit sale price. Use e.g. '12g 50s' or '12.5'.")
+            return
+        end
+        local isDirect = p.directCheck:GetChecked() and true or false
+        local ok, info = ns.RecordSale(sellTargetItemID, qty, unitCopper, {
+            source = "manual",
+            directTrade = isDirect,
+        })
+        if ok and info then
+            local pColor = info.saleProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+            print(string.format(
+                "|cff4fd1c5[ForeverInvest]|r Recorded sale of x%d — Realized: %s%s|r%s",
+                info.qty,
+                pColor,
+                ns.FormatMoney(info.saleProfit, true),
+                info.archived and " |cff8b95a5(Moved to Sold)|r" or ""
+            ))
+            if info.archived then
+                selectedItemID = nil
+            end
+            p:Hide()
+            RefreshUI()
+        else
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(info))
+        end
+    end)
+
+    p:Hide()
+    sellPopup = p
+    return p
+end
+
+ShowRecordSalePopup = function(itemID)
+    local profile = ns.GetProfile()
+    local inv = profile.investments[itemID]
+    if not inv then return end
+
+    local p = BuildSellPopup()
+    sellTargetItemID = itemID
+    local currentUnit = ns.GetInvestmentMetrics(inv)
+    p.title:SetText("|cff4fd1c5Record Sale|r — " .. (inv.name or ("Item #" .. itemID)))
+    p.sub:SetText(string.format("Open quantity: x%d  |  Buy: %s ea", inv.quantity or 1, ns.FormatMoneyShort(inv.purchasePrice)))
+    p.qtyBox:SetText("1")
+    p.priceBox:SetText(ns.FormatMoneyInput(currentUnit))
+    p.directCheck:SetChecked(false)
+    p.UpdatePreview()
     p:Show()
 end
 

@@ -450,11 +450,22 @@ function ns.GetProfile()
     local key = GetRealmKey()
     if not ForeverInvestDB.profiles[key] then
         ForeverInvestDB.profiles[key] = {
-            investments = {},       -- [itemID] = { itemID, name, link, icon, quantity, purchasePrice, manualOverride, purchasedAt, history = { {t, price}, ... } }
-            portfolioHistory = {},  -- { { t = timestamp, value = totalMarketCopper, cost = totalCostCopper }, ... }
+            investments = {},       -- [itemID] = { itemID, name, link, icon, quantity, purchasePrice, listingFee, pendingDeposits, realizedProfit, realizedProceeds, sales, ... }
+            soldHistory = {},       -- archived completed trades (quantity reached 0)
+            portfolioHistory = {},  -- { { t = timestamp, value = totalWealthCopper, cost = totalCostBasisCopper }, ... }
+            realizedCash = 0,
+            realizedCost = 0,
+            realizedProfit = 0,
         }
     end
-    return ForeverInvestDB.profiles[key]
+    local p = ForeverInvestDB.profiles[key]
+    p.investments = p.investments or {}
+    p.soldHistory = p.soldHistory or {}
+    p.portfolioHistory = p.portfolioHistory or {}
+    p.realizedCash = p.realizedCash or 0
+    p.realizedCost = p.realizedCost or 0
+    p.realizedProfit = p.realizedProfit or 0
+    return p
 end
 
 function ns.NotifyDataChanged()
@@ -623,7 +634,7 @@ function ns.UpdateInvestment(itemID, newPurchasePriceCopper, newQuantity, newLis
     return true
 end
 
---- Accumulates an Auction House listing fee / deposit onto a tracked investment.
+--- Accumulates a confirmed lost listing fee onto a tracked investment.
 function ns.AddListingFee(itemID, feeCopper)
     itemID = tonumber(itemID)
     feeCopper = tonumber(feeCopper)
@@ -644,6 +655,238 @@ function ns.AddListingFee(itemID, feeCopper)
     ns.RecordPortfolioSnapshot(time())
     ns.NotifyDataChanged()
     return true
+end
+
+--- Records a pending AH listing deposit (refunded if sold, converted to lost listingFee if returned unsold).
+function ns.RecordPendingListing(itemID, qty, depositCopper)
+    itemID = tonumber(itemID)
+    qty = math.max(1, math.floor(tonumber(qty) or 1))
+    depositCopper = math.floor((tonumber(depositCopper) or 0) + 0.5)
+    if not itemID or depositCopper <= 0 then
+        return false
+    end
+
+    local profile = ns.GetProfile()
+    local inv = profile.investments[itemID]
+    if not inv then
+        return false
+    end
+
+    local charName, charClass = ns.GetCurrentCharacterInfo()
+    inv.lastListedBy = charName
+    inv.lastListedByClass = charClass
+    inv.pendingDeposits = inv.pendingDeposits or {}
+    table.insert(inv.pendingDeposits, {
+        qty = qty,
+        deposit = depositCopper,
+        t = time(),
+    })
+    -- Keep pending queue bounded
+    if #inv.pendingDeposits > 60 then
+        table.remove(inv.pendingDeposits, 1)
+    end
+    return true
+end
+
+--- Consumes matching pending deposit(s) for `qty` items (FIFO) and returns total deposit copper consumed.
+local function ConsumePendingDeposit(inv, qty)
+    if not inv or not inv.pendingDeposits or #inv.pendingDeposits == 0 then
+        return 0
+    end
+    local remaining = math.max(1, math.floor(qty or 1))
+    local consumed = 0
+    local i = 1
+    while i <= #inv.pendingDeposits and remaining > 0 do
+        local p = inv.pendingDeposits[i]
+        if p.qty <= remaining then
+            consumed = consumed + (p.deposit or 0)
+            remaining = remaining - p.qty
+            table.remove(inv.pendingDeposits, i)
+        else
+            local frac = remaining / p.qty
+            local partDeposit = math.floor((p.deposit or 0) * frac + 0.5)
+            consumed = consumed + partDeposit
+            p.deposit = math.max(0, (p.deposit or 0) - partDeposit)
+            p.qty = p.qty - remaining
+            remaining = 0
+        end
+    end
+    return consumed
+end
+
+--- Called when an unsold (expired/canceled) auction is looted from the mailbox.
+--- Converts the pending deposit (or fallback estimate) into a permanent lost listingFee.
+function ns.RecordReturnedListing(itemID, returnedQty, fallbackDepositCopper)
+    itemID = tonumber(itemID)
+    returnedQty = math.max(1, math.floor(tonumber(returnedQty) or 1))
+    if not itemID then
+        return false, 0
+    end
+
+    local profile = ns.GetProfile()
+    local inv = profile.investments[itemID]
+    if not inv then
+        return false, 0
+    end
+
+    local lostDeposit = ConsumePendingDeposit(inv, returnedQty)
+    if lostDeposit <= 0 and fallbackDepositCopper and fallbackDepositCopper > 0 then
+        lostDeposit = math.floor(fallbackDepositCopper + 0.5)
+    end
+
+    if lostDeposit > 0 then
+        inv.listingFee = (inv.listingFee or 0) + lostDeposit
+        ns.RecordPortfolioSnapshot(time())
+        ns.NotifyDataChanged()
+        return true, lostDeposit
+    end
+    return false, 0
+end
+
+--- Matches an item name (e.g. from mailbox invoice) to a currently tracked itemID.
+function ns.FindTrackedItemByName(itemName)
+    if type(itemName) ~= "string" or itemName == "" then
+        return nil
+    end
+    local target = itemName:lower()
+    local profile = ns.GetProfile()
+    for itemID, inv in pairs(profile.investments) do
+        if inv.name and inv.name:lower() == target then
+            return itemID
+        end
+    end
+    return nil
+end
+
+--- Records a partial or full sale with proportional cost & listing-fee allocation.
+--- opts = { directTrade = bool, explicitAHCut = number|nil, refundedDeposit = number|nil, source = "manual"|"ah" }
+function ns.RecordSale(itemID, soldQty, unitSalePriceCopper, opts)
+    opts = opts or {}
+    itemID = tonumber(itemID)
+    soldQty = math.floor(tonumber(soldQty) or 0)
+    unitSalePriceCopper = math.floor((tonumber(unitSalePriceCopper) or 0) + 0.5)
+
+    if not itemID or soldQty <= 0 or unitSalePriceCopper < 0 then
+        return false, "Invalid sale quantity or price."
+    end
+
+    local profile = ns.GetProfile()
+    local inv = profile.investments[itemID]
+    if not inv then
+        return false, "Item is not in active investments."
+    end
+
+    local openQty = inv.quantity or 1
+    if openQty <= 0 then
+        return false, "No remaining quantity to sell."
+    end
+
+    local actualQty = math.min(soldQty, openQty)
+    local fraction = actualQty / openQty
+
+    -- If this was an AH sale, its deposit was refunded, so remove it from pendingDeposits (not lost)
+    if opts.source == "ah" then
+        ConsumePendingDeposit(inv, actualQty)
+    end
+
+    local allocatedBuyCost = math.floor(((inv.purchasePrice or 0) * actualQty) + 0.5)
+    local allocatedListingFee = math.floor(((inv.listingFee or 0) * fraction) + 0.5)
+    local grossSale = math.floor((unitSalePriceCopper * actualQty) + 0.5)
+
+    local ahCut = 0
+    if opts.explicitAHCut ~= nil then
+        ahCut = math.max(0, math.floor(opts.explicitAHCut + 0.5))
+    elseif not opts.directTrade and ns.IsAHCutEnabled() then
+        ahCut = math.floor(grossSale * 0.05 + 0.5)
+    end
+
+    local netProceeds = grossSale - ahCut
+    local allocatedTotalCost = allocatedBuyCost + allocatedListingFee
+    local saleProfit = netProceeds - allocatedTotalCost
+
+    local charName, charClass = ns.GetCurrentCharacterInfo()
+    local now = time()
+
+    -- Deduct proportional lost listing fees from the remaining open position
+    inv.listingFee = math.max(0, (inv.listingFee or 0) - allocatedListingFee)
+    inv.quantity = openQty - actualQty
+    inv.realizedProfit = (inv.realizedProfit or 0) + saleProfit
+    inv.realizedProceeds = (inv.realizedProceeds or 0) + netProceeds
+    inv.realizedCost = (inv.realizedCost or 0) + allocatedTotalCost
+    inv.totalSoldQty = (inv.totalSoldQty or 0) + actualQty
+
+    inv.sales = inv.sales or {}
+    table.insert(inv.sales, {
+        t = now,
+        qty = actualQty,
+        unitPrice = unitSalePriceCopper,
+        gross = grossSale,
+        ahCut = ahCut,
+        allocatedBuyCost = allocatedBuyCost,
+        allocatedFee = allocatedListingFee,
+        profit = saleProfit,
+        source = opts.source or "manual",
+        directTrade = opts.directTrade and true or false,
+        soldBy = charName,
+        soldByClass = charClass,
+    })
+
+    -- Update profile-level realized totals
+    profile.realizedCash = (profile.realizedCash or 0) + netProceeds
+    profile.realizedCost = (profile.realizedCost or 0) + allocatedTotalCost
+    profile.realizedProfit = (profile.realizedProfit or 0) + saleProfit
+
+    local archived = false
+    if inv.quantity <= 0 then
+        -- Archive completed trade into Sold / History; future buys start a fresh open position
+        local totalCost = inv.realizedCost or allocatedTotalCost
+        local roiPct = totalCost > 0 and ((inv.realizedProfit / totalCost) * 100) or 0
+        table.insert(profile.soldHistory, 1, {
+            itemID = inv.itemID,
+            name = inv.name,
+            link = inv.link,
+            icon = inv.icon,
+            totalSoldQty = inv.totalSoldQty,
+            avgBuyPrice = inv.purchasePrice,
+            realizedProceeds = inv.realizedProceeds,
+            realizedCost = totalCost,
+            realizedProfit = inv.realizedProfit,
+            roiPct = roiPct,
+            addedBy = inv.addedBy,
+            addedByClass = inv.addedByClass,
+            closedBy = charName,
+            closedByClass = charClass,
+            purchasedAt = inv.purchasedAt,
+            closedAt = now,
+            sales = inv.sales,
+        })
+        if #profile.soldHistory > 200 then
+            table.remove(profile.soldHistory)
+        end
+        profile.investments[itemID] = nil
+        archived = true
+    end
+
+    ns.RecordPortfolioSnapshot(now)
+    ns.NotifyDataChanged()
+    return true, {
+        qty = actualQty,
+        saleProfit = saleProfit,
+        netProceeds = netProceeds,
+        allocatedFee = allocatedListingFee,
+        ahCut = ahCut,
+        archived = archived,
+    }
+end
+
+function ns.RemoveSoldHistory(index)
+    local profile = ns.GetProfile()
+    if profile.soldHistory and profile.soldHistory[index] then
+        table.remove(profile.soldHistory, index)
+        ns.NotifyDataChanged()
+        return true
+    end
+    return false
 end
 
 function ns.IsAHCutEnabled()
@@ -698,32 +941,40 @@ end
 
 function ns.GetPortfolioTotals()
     local profile = ns.GetProfile()
-    local totalCost = 0
-    local totalValue = 0
+    local openCost = 0
+    local openValue = 0
     local totalListingFees = 0
     local totalAHCut = 0
-    local totalNetProfit = 0
+    local unrealizedProfit = 0
     local itemCount = 0
 
     for _, inv in pairs(profile.investments) do
         itemCount = itemCount + 1
         local _, marketTotal, purchaseTotal, listingFee, ahCut, netProfit = ns.GetInvestmentMetrics(inv)
-        totalValue = totalValue + marketTotal
-        totalCost = totalCost + purchaseTotal + listingFee
+        openValue = openValue + marketTotal
+        openCost = openCost + purchaseTotal + listingFee
         totalListingFees = totalListingFees + listingFee
         totalAHCut = totalAHCut + ahCut
-        totalNetProfit = totalNetProfit + netProfit
+        unrealizedProfit = unrealizedProfit + netProfit
     end
 
-    local roiPct = totalCost > 0 and ((totalNetProfit / totalCost) * 100) or 0
-    return totalValue, totalCost, totalNetProfit, roiPct, itemCount, totalListingFees, totalAHCut
+    local realizedCash = profile.realizedCash or 0
+    local realizedCost = profile.realizedCost or 0
+    local realizedProfit = profile.realizedProfit or 0
+
+    local totalWealth = openValue + realizedCash
+    local totalCostBasis = openCost + realizedCost
+    local totalProfit = unrealizedProfit + realizedProfit
+    local roiPct = totalCostBasis > 0 and ((totalProfit / totalCostBasis) * 100) or 0
+
+    return totalWealth, totalCostBasis, totalProfit, roiPct, itemCount, totalListingFees, totalAHCut, openValue, openCost, unrealizedProfit, realizedProfit, realizedCash
 end
 
 function ns.RecordPortfolioSnapshot(now)
     now = now or time()
     local profile = ns.GetProfile()
-    local totalValue, totalCost, _, _, itemCount = ns.GetPortfolioTotals()
-    if itemCount == 0 then
+    local totalWealth, totalCostBasis, _, _, itemCount, _, _, _, _, _, _, realizedCash = ns.GetPortfolioTotals()
+    if itemCount == 0 and realizedCash == 0 then
         return
     end
 
@@ -731,12 +982,12 @@ function ns.RecordPortfolioSnapshot(now)
     local count = #hist
     if count > 0 and (now - hist[count].t) < 600 then
         hist[count].t = now
-        hist[count].value = totalValue
-        hist[count].cost = totalCost
+        hist[count].value = totalWealth
+        hist[count].cost = totalCostBasis
         return
     end
 
-    table.insert(hist, { t = now, value = totalValue, cost = totalCost })
+    table.insert(hist, { t = now, value = totalWealth, cost = totalCostBasis })
     if #hist > 365 then
         table.remove(hist, 1)
     end
