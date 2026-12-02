@@ -13,46 +13,71 @@ local selectedSoldIndex = nil
 local rowPool = {}
 local ShowRecordSalePopup -- forward declaration
 
+local function StyleWindowFrame(frame)
+    frame:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Gold-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 24,
+        insets = { left = 6, right = 6, top = 6, bottom = 6 },
+    })
+    frame:SetBackdropColor(0.08, 0.08, 0.10, 0.96)
+    frame:SetBackdropBorderColor(0.92, 0.80, 0.48, 1)
+end
+
+local function StyleInsetFrame(frame)
+    frame:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 12,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    frame:SetBackdropColor(0.05, 0.06, 0.08, 0.88)
+    frame:SetBackdropBorderColor(0.55, 0.46, 0.28, 0.85)
+end
+
+local function StyleMenuPopover(frame)
+    frame:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 14,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    frame:SetBackdropColor(0.07, 0.07, 0.09, 0.98)
+    frame:SetBackdropBorderColor(0.80, 0.67, 0.35, 1)
+end
+
 local function StyleBackdrop(frame, bgR, bgG, bgB, bgA, borderR, borderG, borderB)
     frame:SetBackdrop({
         bgFile = "Interface\\Buttons\\WHITE8x8",
         edgeFile = "Interface\\Buttons\\WHITE8x8",
         edgeSize = 1,
     })
-    frame:SetBackdropColor(bgR or 0.09, bgG or 0.10, bgB or 0.14, bgA or 0.96)
-    frame:SetBackdropBorderColor(borderR or 0.25, borderG or 0.28, borderB or 0.36, 1)
+    frame:SetBackdropColor(bgR or 0.08, bgG or 0.09, bgB or 0.11, bgA or 0.90)
+    frame:SetBackdropBorderColor(borderR or 0.35, borderG or 0.30, borderB or 0.20, 0.75)
 end
 
 local function CreateStyledButton(parent, width, height, text)
-    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    local btn = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
     btn:SetSize(width, height)
-    StyleBackdrop(btn, 0.16, 0.19, 0.26, 1, 0.32, 0.37, 0.48)
-
-    btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    btn.label:SetPoint("CENTER")
-    btn.label:SetText(text)
-    btn.label:SetTextColor(0.92, 0.95, 1.0)
-
-    btn:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(0.22, 0.27, 0.36, 1)
-    end)
-    btn:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(0.16, 0.19, 0.26, 1)
-    end)
-
+    btn:SetText(text or "")
+    btn.label = btn:GetFontString() or btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     return btn
 end
 
 local function CreateStyledEditBox(parent, width, height, placeholder)
-    local eb = CreateFrame("EditBox", nil, parent, "BackdropTemplate")
+    local eb = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
     eb:SetSize(width, height)
     eb:SetAutoFocus(false)
     eb:SetFontObject("ChatFontNormal")
-    eb:SetTextInsets(6, 6, 0, 0)
-    StyleBackdrop(eb, 0.06, 0.07, 0.10, 1, 0.28, 0.32, 0.42)
 
     eb.placeholder = eb:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    eb.placeholder:SetPoint("LEFT", eb, "LEFT", 7, 0)
+    eb.placeholder:SetPoint("LEFT", eb, "LEFT", 4, 0)
     eb.placeholder:SetText(placeholder or "")
 
     eb:SetScript("OnTextChanged", function(self)
@@ -67,6 +92,21 @@ local function CreateStyledEditBox(parent, width, height, placeholder)
     end)
 
     return eb
+end
+
+local function AttachTooltip(frame, title, desc, anchor)
+    frame:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, anchor or "ANCHOR_BOTTOMLEFT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(title, 1.0, 0.82, 0.0)
+        if desc and desc ~= "" then
+            GameTooltip:AddLine(desc, 0.88, 0.88, 0.88, true)
+        end
+        GameTooltip:Show()
+    end)
+    frame:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
 end
 
 --------------------------------------------------------------------------------
@@ -95,35 +135,33 @@ local function RefreshUI()
     ))
 
     if ns.IsAuctionatorAvailable() then
-        mainFrame.statusText:SetText("|cff3ddc84Auctionator Connected|r")
+        mainFrame.statusDot:SetText("|cff3ddc84●|r")
+        mainFrame.statusBtn.statusTitle = "Auctionator Connected"
+        mainFrame.statusBtn.statusDesc = "Reading live market prices from Auctionator."
     else
-        mainFrame.statusText:SetText("|cfff05c5cAuctionator Not Found|r")
+        mainFrame.statusDot:SetText("|cfff05c5c●|r")
+        mainFrame.statusBtn.statusTitle = "Auctionator Not Found"
+        mainFrame.statusBtn.statusDesc = "Enable Auctionator to load market prices and run scans."
     end
 
     -- 2. Sidebar mode tabs (Active vs Sold History)
     local soldCount = #(profile.soldHistory or {})
-    mainFrame.soldTabBtn.label:SetText(string.format("Sold (%d)", soldCount))
+    mainFrame.soldTabBtn:SetText(string.format("Sold (%d)", soldCount))
     if sidebarMode == "active" then
-        mainFrame.activeTabBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-        mainFrame.activeTabBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
-        mainFrame.soldTabBtn:SetBackdropBorderColor(0.25, 0.28, 0.36, 1)
-        mainFrame.soldTabBtn:SetBackdropColor(0.11, 0.13, 0.18, 1)
+        mainFrame.activeTabBtn:SetAlpha(1.0)
+        mainFrame.soldTabBtn:SetAlpha(0.65)
         mainFrame.portfolioBtn:Show()
     else
-        mainFrame.soldTabBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-        mainFrame.soldTabBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
-        mainFrame.activeTabBtn:SetBackdropBorderColor(0.25, 0.28, 0.36, 1)
-        mainFrame.activeTabBtn:SetBackdropColor(0.11, 0.13, 0.18, 1)
+        mainFrame.activeTabBtn:SetAlpha(0.65)
+        mainFrame.soldTabBtn:SetAlpha(1.0)
         mainFrame.portfolioBtn:Hide()
     end
 
     -- Highlight Portfolio Overview button if neither a lot nor a multi-lot group is selected
     if sidebarMode == "active" and selectedLotKey == nil and selectedGroupItemID == nil then
-        mainFrame.portfolioBtn:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-        mainFrame.portfolioBtn:SetBackdropColor(0.14, 0.22, 0.28, 1)
+        mainFrame.portfolioBtn:SetAlpha(1.0)
     else
-        mainFrame.portfolioBtn:SetBackdropBorderColor(0.25, 0.28, 0.36, 1)
-        mainFrame.portfolioBtn:SetBackdropColor(0.12, 0.14, 0.19, 1)
+        mainFrame.portfolioBtn:SetAlpha(0.72)
     end
 
     -- Reset stale selections
@@ -221,8 +259,8 @@ local function RefreshUI()
                 row.subText:SetText(string.format("%s  %s%s", ns.FormatMoneyShort(currentUnit), pctStr, charTag))
 
                 if selectedLotKey == inv.lotKey then
-                    row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-                    row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                    row:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
+                    row:SetBackdropColor(0.18, 0.15, 0.09, 0.92)
                 else
                     row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
                     row:SetBackdropColor(0.11, 0.13, 0.18, 1)
@@ -290,8 +328,8 @@ local function RefreshUI()
                 parentRow.subText:SetText(string.format("%s  %s  |cff8b95a5Avg %s|r", ns.FormatMoneyShort(combined.currentUnit), pctStr, ns.FormatMoneyShort(combined.avgBuyUnit)))
 
                 if selectedGroupItemID == group.itemID and selectedLotKey == nil then
-                    parentRow:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-                    parentRow:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                    parentRow:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
+                    parentRow:SetBackdropColor(0.18, 0.15, 0.09, 0.92)
                 else
                     parentRow:SetBackdropBorderColor(0.24, 0.30, 0.40, 1)
                     parentRow:SetBackdropColor(0.12, 0.14, 0.20, 1)
@@ -350,8 +388,8 @@ local function RefreshUI()
                         childRow.subText:SetText(string.format("%s%s  |cff8b95a5%s|r", pctStrLot, charTag, date("%m/%d", inv.purchasedAt or time())))
 
                         if selectedLotKey == inv.lotKey then
-                            childRow:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-                            childRow:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                            childRow:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
+                            childRow:SetBackdropColor(0.18, 0.15, 0.09, 0.92)
                         else
                             childRow:SetBackdropBorderColor(0.20, 0.23, 0.30, 1)
                             childRow:SetBackdropColor(0.09, 0.10, 0.15, 1)
@@ -424,8 +462,8 @@ local function RefreshUI()
             row.subText:SetText(string.format("%s%s (%+.1f%%)|r  |cff8b95a5%s|r", c, ns.FormatMoneyShort(p), rec.roiPct or 0, date("%m/%d", rec.closedAt or time())))
 
             if selectedSoldIndex == idx then
-                row:SetBackdropBorderColor(0.31, 0.82, 0.77, 1)
-                row:SetBackdropColor(0.15, 0.22, 0.28, 1)
+                row:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
+                row:SetBackdropColor(0.18, 0.15, 0.09, 0.92)
             else
                 row:SetBackdropBorderColor(0.22, 0.25, 0.33, 1)
                 row:SetBackdropColor(0.11, 0.13, 0.18, 1)
@@ -599,7 +637,7 @@ local function BuildMainFrame()
     end
 
     local f = CreateFrame("Frame", "ForeverInvestMainFrame", UIParent, "BackdropTemplate")
-    f:SetSize(780, 500)
+    f:SetSize(790, 510)
     f:SetPoint("CENTER")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -607,113 +645,213 @@ local function BuildMainFrame()
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:SetFrameStrata("HIGH")
-    StyleBackdrop(f, 0.08, 0.09, 0.13, 0.97, 0.26, 0.30, 0.40)
+    StyleWindowFrame(f)
 
     tinsert(UISpecialFrames, "ForeverInvestMainFrame")
 
-    -- Title bar
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
-    title:SetText("|cff4fd1c5ForeverInvest|r")
-
-    f.statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    f.statusText:SetPoint("LEFT", title, "RIGHT", 12, 0)
-
-    local closeBtn = CreateStyledButton(f, 24, 22, "X")
-    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -10, -10)
+    -- Native Blizzard Close Button
+    local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -6)
     closeBtn:SetScript("OnClick", function() f:Hide() end)
 
-    local refreshBtn = CreateStyledButton(f, 52, 22, "Sync")
-    refreshBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
-    refreshBtn:SetScript("OnClick", function()
-        local count = ns.RefreshAllPrices()
-        print(string.format("|cff4fd1c5[ForeverInvest]|r Synced %d item(s) from Auctionator.", count))
-    end)
+    -- Header Left: Emblem + Gold Title + Minimal Status Dot (hover for status)
+    local titleIcon = f:CreateTexture(nil, "ARTWORK")
+    titleIcon:SetSize(20, 20)
+    titleIcon:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -14)
+    titleIcon:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
 
-    local scanBtn = CreateStyledButton(f, 88, 22, "Scan Tracked")
-    scanBtn:SetPoint("RIGHT", refreshBtn, "LEFT", -6, 0)
-    scanBtn.label:SetTextColor(0.31, 0.90, 0.80)
-    scanBtn:SetScript("OnClick", function()
-        local ok, result = ns.ScanTrackedItems()
-        if ok then
-            print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d tracked item(s) via Auctionator...", result))
-        else
-            print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
-        end
-    end)
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("LEFT", titleIcon, "RIGHT", 7, 0)
+    title:SetText("|cffffd100ForeverInvest|r")
 
-    local guildSyncBtn = CreateStyledButton(f, 76, 22, "Guild Sync")
-    guildSyncBtn:SetPoint("RIGHT", scanBtn, "LEFT", -6, 0)
-    guildSyncBtn.label:SetTextColor(0.55, 0.82, 1.0)
-    guildSyncBtn:SetScript("OnClick", function()
-        local ok, result = ns.RequestGuildSync()
-        if ok then
-            print(string.format("|cff4fd1c5[ForeverInvest]|r Checking guild for newer prices (%d item(s))...", result))
-        else
-            print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
-        end
+    local statusBtn = CreateFrame("Button", nil, f)
+    statusBtn:SetSize(18, 18)
+    statusBtn:SetPoint("LEFT", title, "RIGHT", 6, 0)
+    f.statusDot = statusBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    f.statusDot:SetPoint("CENTER")
+    statusBtn.statusTitle = "Auctionator Status"
+    statusBtn.statusDesc = ""
+    statusBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(self.statusTitle, 1.0, 0.82, 0.0)
+        GameTooltip:AddLine(self.statusDesc, 0.88, 0.88, 0.88, true)
+        GameTooltip:Show()
     end)
+    statusBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f.statusBtn = statusBtn
 
-    -- Auto-track checkbox
-    local autoCheck = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+    -- Header Right: [Sync v] [Options Cogwheel] [X]
+    local optionsBtn = CreateFrame("Button", nil, f)
+    optionsBtn:SetSize(24, 24)
+    optionsBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
+    local optTex = optionsBtn:CreateTexture(nil, "ARTWORK")
+    optTex:SetAllPoints()
+    optTex:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+    optionsBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+    AttachTooltip(optionsBtn, "Options", "Configure AH purchase prompts and 5% Auction House fee calculations.")
+
+    local syncDropBtn = CreateStyledButton(f, 84, 22, "Sync v")
+    syncDropBtn:SetPoint("RIGHT", optionsBtn, "LEFT", -6, 0)
+    AttachTooltip(syncDropBtn, "Sync & Scans", "Open sync actions: local Auctionator refresh, targeted AH scan, or Guild Sync.")
+
+    -- Popover 1: Options Cogwheel Menu
+    local optionsMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    optionsMenu:SetFrameStrata("DIALOG")
+    optionsMenu:SetSize(210, 84)
+    optionsMenu:SetPoint("TOPRIGHT", optionsBtn, "BOTTOMRIGHT", 4, -4)
+    StyleMenuPopover(optionsMenu)
+    optionsMenu:Hide()
+
+    local optHeader = optionsMenu:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    optHeader:SetPoint("TOPLEFT", optionsMenu, "TOPLEFT", 12, -10)
+    optHeader:SetText("|cffffd100Options|r")
+
+    local autoCheck = CreateFrame("CheckButton", nil, optionsMenu, "UICheckButtonTemplate")
     autoCheck:SetSize(22, 22)
-    autoCheck:SetPoint("RIGHT", guildSyncBtn, "LEFT", -96, 0)
+    autoCheck:SetPoint("TOPLEFT", optHeader, "BOTTOMLEFT", -2, -6)
     autoCheck:SetChecked(ForeverInvestDB.settings.autoTrackPurchases ~= false)
     autoCheck:SetScript("OnClick", function(self)
         ForeverInvestDB.settings.autoTrackPurchases = self:GetChecked() and true or false
     end)
-    local autoLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    autoLabel:SetPoint("LEFT", autoCheck, "RIGHT", 2, 0)
-    autoLabel:SetText("AH Buy Prompt")
-    autoLabel:SetTextColor(0.82, 0.86, 0.92)
+    local autoLabel = optionsMenu:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    autoLabel:SetPoint("LEFT", autoCheck, "RIGHT", 4, 0)
+    autoLabel:SetText("AH Buy Prompt & Mail Sync")
+    AttachTooltip(autoCheck, "AH Buy Prompt & Mail Sync", "Prompts you to pick investments when closing the AH, and auto-tracks mailbox sales and lost deposits on returned auctions.", "ANCHOR_LEFT")
 
-    -- 5% AH Cut checkbox
-    local cutCheck = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+    local cutCheck = CreateFrame("CheckButton", nil, optionsMenu, "UICheckButtonTemplate")
     cutCheck:SetSize(22, 22)
-    cutCheck:SetPoint("RIGHT", autoCheck, "LEFT", -84, 0)
+    cutCheck:SetPoint("TOPLEFT", autoCheck, "BOTTOMLEFT", 0, -2)
     cutCheck:SetChecked(ns.IsAHCutEnabled())
     cutCheck:SetScript("OnClick", function(self)
         ForeverInvestDB.settings.includeAHCut = self:GetChecked() and true or false
         RefreshUI()
     end)
-    local cutLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    cutLabel:SetPoint("LEFT", cutCheck, "RIGHT", 2, 0)
-    cutLabel:SetText("5% AH Cut")
-    cutLabel:SetTextColor(0.82, 0.86, 0.92)
+    local cutLabel = optionsMenu:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cutLabel:SetPoint("LEFT", cutCheck, "RIGHT", 4, 0)
+    cutLabel:SetText("Include 5% AH Cut")
+    AttachTooltip(cutCheck, "Include 5% AH Cut", "Subtracts WoW's standard 5% Auction House cut from break-even baselines and unrealized net profit.", "ANCHOR_LEFT")
 
-    -- Summary bar
+    -- Popover 2: Sync Dropdown Menu (to the left of the cogwheel)
+    local syncMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    syncMenu:SetFrameStrata("DIALOG")
+    syncMenu:SetSize(182, 102)
+    syncMenu:SetPoint("TOPRIGHT", syncDropBtn, "BOTTOMRIGHT", 0, -4)
+    StyleMenuPopover(syncMenu)
+    syncMenu:Hide()
+
+    local syncActions = {
+        {
+            text = "Sync Local Scans",
+            title = "Sync Local Scans",
+            desc = "Refreshes all tracked items from your local Auctionator scan database.",
+            onClick = function()
+                local count = ns.RefreshAllPrices()
+                print(string.format("|cff4fd1c5[ForeverInvest]|r Synced %d item(s) from Auctionator.", count))
+            end,
+        },
+        {
+            text = "Scan Tracked (AH)",
+            title = "Scan Tracked Items (AH)",
+            desc = "Uses Auctionator to scan only your tracked investments instead of a full scan. Requires the Auction House to be open.",
+            onClick = function()
+                local ok, result = ns.ScanTrackedItems()
+                if ok then
+                    print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d tracked item(s) via Auctionator...", result))
+                else
+                    print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
+                end
+            end,
+        },
+        {
+            text = "Guild Sync",
+            title = "Guild Scan Sync",
+            desc = "Silently requests newer Auctionator prices for your tracked items from online guildmates running ForeverInvest or ForeverInvestSync.",
+            onClick = function()
+                local ok, result = ns.RequestGuildSync()
+                if ok then
+                    print(string.format("|cff4fd1c5[ForeverInvest]|r Checking guild for newer prices (%d item(s))...", result))
+                else
+                    print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
+                end
+            end,
+        },
+    }
+
+    for i, action in ipairs(syncActions) do
+        local itemBtn = CreateFrame("Button", nil, syncMenu)
+        itemBtn:SetSize(166, 26)
+        itemBtn:SetPoint("TOPLEFT", syncMenu, "TOPLEFT", 8, -10 - (i - 1) * 28)
+
+        local hl = itemBtn:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(0.85, 0.70, 0.30, 0.22)
+
+        local lbl = itemBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("LEFT", itemBtn, "LEFT", 8, 0)
+        lbl:SetText(action.text)
+
+        AttachTooltip(itemBtn, action.title, action.desc, "ANCHOR_LEFT")
+        itemBtn:SetScript("OnClick", function()
+            syncMenu:Hide()
+            action.onClick()
+        end)
+    end
+
+    optionsBtn:SetScript("OnClick", function()
+        syncMenu:Hide()
+        if optionsMenu:IsShown() then
+            optionsMenu:Hide()
+        else
+            optionsMenu:Show()
+        end
+    end)
+
+    syncDropBtn:SetScript("OnClick", function()
+        optionsMenu:Hide()
+        if syncMenu:IsShown() then
+            syncMenu:Hide()
+        else
+            syncMenu:Show()
+        end
+    end)
+
+    f.optionsMenu = optionsMenu
+    f.syncMenu = syncMenu
+
+    -- Summary bar (clean Blizzard inset)
     local summaryBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    summaryBar:SetPoint("TOPLEFT", f, "TOPLEFT", 12, -40)
-    summaryBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -40)
+    summaryBar:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -44)
+    summaryBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -44)
     summaryBar:SetHeight(30)
-    StyleBackdrop(summaryBar, 0.11, 0.13, 0.18, 1, 0.22, 0.26, 0.34)
+    StyleInsetFrame(summaryBar)
 
     f.summaryText = summaryBar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     f.summaryText:SetPoint("LEFT", summaryBar, "LEFT", 12, 0)
 
     -- Left Sidebar (Tracked Investments)
     local sidebar = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    sidebar:SetPoint("TOPLEFT", summaryBar, "BOTTOMLEFT", 0, -10)
-    sidebar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 52)
-    sidebar:SetWidth(220)
-    StyleBackdrop(sidebar, 0.09, 0.10, 0.14, 1, 0.22, 0.25, 0.33)
+    sidebar:SetPoint("TOPLEFT", summaryBar, "BOTTOMLEFT", 0, -8)
+    sidebar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 54)
+    sidebar:SetWidth(226)
+    StyleInsetFrame(sidebar)
 
     -- Sidebar Tabs: Active | Sold
-    f.activeTabBtn = CreateStyledButton(sidebar, 101, 24, "Active")
-    f.activeTabBtn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 6, -6)
+    f.activeTabBtn = CreateStyledButton(sidebar, 102, 22, "Active")
+    f.activeTabBtn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 8, -8)
     f.activeTabBtn:SetScript("OnClick", function()
         sidebarMode = "active"
         RefreshUI()
     end)
 
-    f.soldTabBtn = CreateStyledButton(sidebar, 101, 24, "Sold (0)")
+    f.soldTabBtn = CreateStyledButton(sidebar, 102, 22, "Sold (0)")
     f.soldTabBtn:SetPoint("LEFT", f.activeTabBtn, "RIGHT", 6, 0)
     f.soldTabBtn:SetScript("OnClick", function()
         sidebarMode = "sold"
         RefreshUI()
     end)
 
-    f.portfolioBtn = CreateStyledButton(sidebar, 208, 26, "All Investments (Portfolio)")
+    f.portfolioBtn = CreateStyledButton(sidebar, 210, 24, "All Investments (Portfolio)")
     f.portfolioBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
     f.portfolioBtn:SetScript("OnClick", function()
         selectedLotKey = nil
@@ -723,7 +861,7 @@ local function BuildMainFrame()
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, sidebar, "UIPanelScrollFrameTemplate")
     scrollFrame:SetPoint("TOPLEFT", f.portfolioBtn, "BOTTOMLEFT", 0, -6)
-    scrollFrame:SetPoint("BOTTOMRIGHT", sidebar, "BOTTOMRIGHT", -24, 6)
+    scrollFrame:SetPoint("BOTTOMRIGHT", sidebar, "BOTTOMRIGHT", -26, 8)
 
     local scrollChild = CreateFrame("Frame", nil, scrollFrame)
     scrollChild:SetWidth(188)
@@ -733,15 +871,15 @@ local function BuildMainFrame()
 
     -- Right Panel: Graph
     f.graph = ns.CreateGraphWidget(f)
-    f.graph:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 10, 0)
-    f.graph:SetPoint("TOPRIGHT", summaryBar, "BOTTOMRIGHT", 0, -10)
-    f.graph:SetHeight(290)
+    f.graph:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 8, 0)
+    f.graph:SetPoint("TOPRIGHT", summaryBar, "BOTTOMRIGHT", 0, -8)
+    f.graph:SetHeight(292)
 
-    -- Right Panel: Selected Item Editor (manual purchase price override)
+    -- Right Panel: Selected Item Editor
     local editor = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    editor:SetPoint("TOPLEFT", f.graph, "BOTTOMLEFT", 0, -10)
-    editor:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 52)
-    StyleBackdrop(editor, 0.10, 0.12, 0.17, 1, 0.22, 0.26, 0.34)
+    editor:SetPoint("TOPLEFT", f.graph, "BOTTOMLEFT", 0, -8)
+    editor:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 54)
+    StyleInsetFrame(editor)
     f.editorPanel = editor
 
     f.editTitle = editor:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -829,32 +967,32 @@ local function BuildMainFrame()
 
     -- Bottom Bar: Quick Add Investment (supports Alt-click item, Item Name search, or Item ID)
     local addBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    addBar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 12, 10)
-    addBar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 10)
+    addBar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 12)
+    addBar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 12)
     addBar:SetHeight(34)
-    StyleBackdrop(addBar, 0.10, 0.12, 0.17, 1, 0.24, 0.28, 0.38)
+    StyleInsetFrame(addBar)
 
     local addLbl = addBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     addLbl:SetPoint("LEFT", addBar, "LEFT", 10, 0)
     addLbl:SetText("Add Item:")
 
-    local addItemBox = CreateStyledEditBox(addBar, 240, 24, "Alt-click item, name, or ID")
-    addItemBox:SetPoint("LEFT", addLbl, "RIGHT", 6, 0)
+    local addItemBox = CreateStyledEditBox(addBar, 240, 22, "Alt-click item, name, or ID")
+    addItemBox:SetPoint("LEFT", addLbl, "RIGHT", 10, 0)
 
-    local addQtyBox = CreateStyledEditBox(addBar, 52, 24, "Qty")
-    addQtyBox:SetPoint("LEFT", addItemBox, "RIGHT", 8, 0)
+    local addQtyBox = CreateStyledEditBox(addBar, 48, 22, "Qty")
+    addQtyBox:SetPoint("LEFT", addItemBox, "RIGHT", 12, 0)
     addQtyBox:SetText("1")
 
-    local addPriceBox = CreateStyledEditBox(addBar, 140, 24, "Price (blank = scan)")
-    addPriceBox:SetPoint("LEFT", addQtyBox, "RIGHT", 8, 0)
+    local addPriceBox = CreateStyledEditBox(addBar, 136, 22, "Price (blank = scan)")
+    addPriceBox:SetPoint("LEFT", addQtyBox, "RIGHT", 12, 0)
 
     -- Autocomplete dropdown above the Add Item box for searching by name
     local suggestFrame = CreateFrame("Frame", nil, f, "BackdropTemplate")
     suggestFrame:SetFrameStrata("DIALOG")
-    suggestFrame:SetPoint("BOTTOMLEFT", addItemBox, "TOPLEFT", 0, 4)
+    suggestFrame:SetPoint("BOTTOMLEFT", addItemBox, "TOPLEFT", -4, 4)
     suggestFrame:SetWidth(290)
     suggestFrame:SetHeight(10)
-    StyleBackdrop(suggestFrame, 0.08, 0.09, 0.13, 0.98, 0.31, 0.82, 0.77)
+    StyleMenuPopover(suggestFrame)
     suggestFrame:Hide()
 
     local suggestRows = {}
@@ -1028,7 +1166,11 @@ local function BuildMainFrame()
     end
 
     f:SetScript("OnShow", RefreshUI)
-    f:SetScript("OnHide", HideSuggestions)
+    f:SetScript("OnHide", function()
+        HideSuggestions()
+        if f.optionsMenu then f.optionsMenu:Hide() end
+        if f.syncMenu then f.syncMenu:Hide() end
+    end)
     f:Hide()
 
     mainFrame = f
@@ -1049,7 +1191,7 @@ local function BuildReviewPopup()
     end
 
     local p = CreateFrame("Frame", "ForeverInvestPurchasePopup", UIParent, "BackdropTemplate")
-    p:SetSize(430, 320)
+    p:SetSize(440, 326)
     p:SetPoint("CENTER")
     p:SetMovable(true)
     p:EnableMouse(true)
@@ -1057,26 +1199,26 @@ local function BuildReviewPopup()
     p:SetScript("OnDragStart", p.StartMoving)
     p:SetScript("OnDragStop", p.StopMovingOrSizing)
     p:SetFrameStrata("DIALOG")
-    StyleBackdrop(p, 0.08, 0.09, 0.13, 0.98, 0.31, 0.82, 0.77)
+    StyleWindowFrame(p)
 
     tinsert(UISpecialFrames, "ForeverInvestPurchasePopup")
 
     local title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -12)
-    title:SetText("|cff4fd1c5ForeverInvest|r — Add to Portfolio?")
+    title:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -14)
+    title:SetText("|cffffd100ForeverInvest|r — Add to Portfolio?")
 
     local subtitle = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
     subtitle:SetText("Select the items you bought as investments:")
 
-    local closeBtn = CreateStyledButton(p, 24, 22, "X")
-    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -10)
+    local closeBtn = CreateFrame("Button", nil, p, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -6, -6)
     closeBtn:SetScript("OnClick", function() p:Hide() end)
 
     local listBg = CreateFrame("Frame", nil, p, "BackdropTemplate")
-    listBg:SetPoint("TOPLEFT", p, "TOPLEFT", 12, -52)
-    listBg:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -12, 46)
-    StyleBackdrop(listBg, 0.06, 0.07, 0.10, 1, 0.22, 0.25, 0.33)
+    listBg:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -54)
+    listBg:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -14, 48)
+    StyleInsetFrame(listBg)
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, listBg, "UIPanelScrollFrameTemplate")
     scrollFrame:SetPoint("TOPLEFT", listBg, "TOPLEFT", 6, -6)
@@ -1224,7 +1366,7 @@ local function BuildSellPopup()
     end
 
     local p = CreateFrame("Frame", "ForeverInvestSellPopup", UIParent, "BackdropTemplate")
-    p:SetSize(350, 210)
+    p:SetSize(366, 214)
     p:SetPoint("CENTER")
     p:SetMovable(true)
     p:EnableMouse(true)
@@ -1232,18 +1374,18 @@ local function BuildSellPopup()
     p:SetScript("OnDragStart", p.StartMoving)
     p:SetScript("OnDragStop", p.StopMovingOrSizing)
     p:SetFrameStrata("DIALOG")
-    StyleBackdrop(p, 0.08, 0.09, 0.13, 0.98, 0.31, 0.82, 0.77)
+    StyleWindowFrame(p)
 
     tinsert(UISpecialFrames, "ForeverInvestSellPopup")
 
     p.title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    p.title:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -12)
+    p.title:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -14)
 
     p.sub = p:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     p.sub:SetPoint("TOPLEFT", p.title, "BOTTOMLEFT", 0, -4)
 
-    local closeBtn = CreateStyledButton(p, 24, 22, "X")
-    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -10, -10)
+    local closeBtn = CreateFrame("Button", nil, p, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -6, -6)
     closeBtn:SetScript("OnClick", function() p:Hide() end)
 
     local qtyLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")

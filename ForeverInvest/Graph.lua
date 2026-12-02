@@ -30,12 +30,15 @@ end
 function ns.CreateGraphWidget(parent)
     local graph = CreateFrame("Frame", nil, parent, "BackdropTemplate")
     graph:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 12,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
     })
-    graph:SetBackdropColor(0.06, 0.07, 0.10, 0.96)
-    graph:SetBackdropBorderColor(0.20, 0.23, 0.30, 1)
+    graph:SetBackdropColor(0.06, 0.07, 0.09, 0.92)
+    graph:SetBackdropBorderColor(0.55, 0.46, 0.28, 0.85)
 
     graph.lines = {}
     graph.areaSlices = {}
@@ -54,13 +57,13 @@ function ns.CreateGraphWidget(parent)
 
     -- Legend (top-right)
     graph.legendMarket = graph:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -12, -7)
-    graph.legendMarket:SetText("|cff4fd1c5-- Market|r   |cffffb84d-- Break-Even|r   |cff9fb4cc· Scan|r")
+    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -14, -8)
+    graph.legendMarket:SetText("|cff3ddc84-- Market|r   |cffffd100-- Break-Even|r   |cffcccccc· Scan|r")
 
     -- Title (top-left)
     graph.titleText = graph:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    graph.titleText:SetPoint("TOPLEFT", graph, "TOPLEFT", 12, -7)
-    graph.titleText:SetTextColor(0.86, 0.89, 0.95)
+    graph.titleText:SetPoint("TOPLEFT", graph, "TOPLEFT", 12, -8)
+    graph.titleText:SetTextColor(1.0, 0.82, 0.0)
 
     -- 5 horizontal grid lines + Y-axis labels
     for i = 1, 5 do
