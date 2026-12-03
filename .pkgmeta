@@ -1,0 +1,12 @@
+package-as: ForeverInvest
+
+move-folders:
+  ForeverInvest/ForeverInvest: ForeverInvest
+
+ignore:
+  - .github
+  - .gitignore
+  - DOCS.md
+  - README.md
+  - images
+  - ForeverInvestSync
