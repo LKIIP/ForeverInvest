@@ -55,9 +55,9 @@ function ns.CreateGraphWidget(parent)
     graph.emptyText:SetTextColor(0.6, 0.65, 0.72)
     graph.emptyText:SetText("No price history yet.\nRun an Auctionator scan or add an investment.")
 
-    -- Legend (top-right)
+    -- Legend (top-right, leaving room for timeframe dropdown)
     graph.legendMarket = graph:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -14, -8)
+    graph.legendMarket:SetPoint("TOPRIGHT", graph, "TOPRIGHT", -78, -8)
     graph.legendMarket:SetText("|cff3ddc84-- Market|r   |cffffd100-- Break-Even|r   |cffcccccc· Scan|r")
 
     -- Title (top-left)

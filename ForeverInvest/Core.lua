@@ -918,6 +918,7 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
         totalSoldQty = actualQty,
         unitSalePrice = unitSalePriceCopper,
         avgBuyPrice = inv.purchasePrice,
+        allocatedFee = allocatedListingFee,
         realizedProceeds = netProceeds,
         realizedCost = allocatedTotalCost,
         realizedProfit = saleProfit,
@@ -1013,30 +1014,111 @@ function ns.RecordSaleByItemID(itemID, soldQty, unitSalePriceCopper, opts)
     return false, "No remaining quantity to sell."
 end
 
-function ns.RemoveSoldHistory(index)
+function ns.RemoveSoldHistory(index, restoreQty)
     local profile = ns.GetProfile()
     local rec = profile.soldHistory and profile.soldHistory[index]
     if not rec then
         return false
     end
 
-    -- Subtract removed sale's realized amounts so deleting a bad/accidental sale fixes Realized P&L cleanly
+    -- Subtract removed sale's realized amounts so deleting/undoing a sale fixes Realized P&L cleanly
     profile.realizedCash = (profile.realizedCash or 0) - (rec.realizedProceeds or 0)
     profile.realizedCost = (profile.realizedCost or 0) - (rec.realizedCost or 0)
     profile.realizedProfit = (profile.realizedProfit or 0) - (rec.realizedProfit or 0)
 
-    if rec.lotKey and profile.investments[rec.lotKey] then
-        local inv = profile.investments[rec.lotKey]
-        inv.realizedProfit = (inv.realizedProfit or 0) - (rec.realizedProfit or 0)
-        inv.realizedProceeds = (inv.realizedProceeds or 0) - (rec.realizedProceeds or 0)
-        inv.realizedCost = (inv.realizedCost or 0) - (rec.realizedCost or 0)
-        inv.totalSoldQty = math.max(0, (inv.totalSoldQty or 0) - (rec.totalSoldQty or 0))
+    local existingLot = rec.lotKey and profile.investments[rec.lotKey]
+    if existingLot then
+        existingLot.realizedProfit = (existingLot.realizedProfit or 0) - (rec.realizedProfit or 0)
+        existingLot.realizedProceeds = (existingLot.realizedProceeds or 0) - (rec.realizedProceeds or 0)
+        existingLot.realizedCost = (existingLot.realizedCost or 0) - (rec.realizedCost or 0)
+        existingLot.totalSoldQty = math.max(0, (existingLot.totalSoldQty or 0) - (rec.totalSoldQty or 0))
+        if restoreQty then
+            existingLot.quantity = (existingLot.quantity or 0) + (rec.totalSoldQty or 0)
+            existingLot.listingFee = (existingLot.listingFee or 0) + (rec.allocatedFee or 0)
+        end
+    elseif restoreQty and rec.itemID and (rec.totalSoldQty or 0) > 0 then
+        -- Lot had closed to 0; reopen it with the restored quantity, buy price, and allocated fee
+        local lotKey = rec.lotKey or NextLotKey(profile)
+        local now = time()
+        local marketPrice = ns.GetAuctionatorPrice(rec.itemID, rec.link)
+        local reopened = {
+            lotKey = lotKey,
+            itemID = rec.itemID,
+            name = rec.name or ("Item #" .. tostring(rec.itemID)),
+            link = rec.link,
+            icon = rec.icon or 134400,
+            quantity = rec.totalSoldQty,
+            purchasePrice = rec.avgBuyPrice or 0,
+            listingFee = rec.allocatedFee or 0,
+            manualOverride = false,
+            purchasedAt = rec.purchasedAt or now,
+            addedBy = rec.addedBy,
+            addedByClass = rec.addedByClass,
+            history = {},
+        }
+        AppendHistoryPoint(reopened.history, marketPrice or reopened.purchasePrice, now)
+        profile.investments[lotKey] = reopened
     end
 
     table.remove(profile.soldHistory, index)
     ns.RecordPortfolioSnapshot(time())
     ns.NotifyDataChanged()
     return true
+end
+
+--- Returns tooltip data for a tracked item, always computing Break-Even including the 5% AH cut.
+function ns.GetTooltipSummary(itemID)
+    local combined = ns.GetCombinedItemMetrics(itemID)
+    if not combined or combined.totalQty <= 0 then
+        return nil
+    end
+    local totalCost = combined.totalPurchase + combined.totalListingFee
+    local unitCost = totalCost / combined.totalQty
+    local breakEven5Pct = math.ceil(unitCost / 0.95)
+    return {
+        totalQty = combined.totalQty,
+        lotCount = combined.lotCount,
+        avgBuyUnit = combined.avgBuyUnit,
+        breakEven5Pct = breakEven5Pct,
+        totalNetProfit = combined.totalNetProfit,
+        roiPct = combined.roiPct,
+    }
+end
+
+--- Filters graph history points by timeframe ("24h", "7d", "30d", "all").
+function ns.FilterPointsByTimeframe(points, timeframe)
+    if not points or #points <= 1 or not timeframe or timeframe == "all" then
+        return points
+    end
+    local seconds = nil
+    if timeframe == "24h" then
+        seconds = 86400
+    elseif timeframe == "7d" then
+        seconds = 7 * 86400
+    elseif timeframe == "30d" then
+        seconds = 30 * 86400
+    end
+    if not seconds then
+        return points
+    end
+
+    local cutoff = time() - seconds
+    local filtered = {}
+    local lastBefore = nil
+    for _, pt in ipairs(points) do
+        if pt.t >= cutoff then
+            table.insert(filtered, pt)
+        else
+            lastBefore = pt
+        end
+    end
+    if #filtered == 0 then
+        return { points[#points] }
+    end
+    if #filtered == 1 and lastBefore then
+        table.insert(filtered, 1, lastBefore)
+    end
+    return filtered
 end
 
 function ns.IsAHCutEnabled()

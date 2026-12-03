@@ -224,7 +224,22 @@ local function RefreshUI()
                 table.insert(groupsByID[id].lots, inv)
             end
         end
+        -- Sort active groups according to ForeverInvestDB.settings.sortBy ("name"|"profit"|"roi"|"value")
+        local sortBy = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.sortBy) or "name"
+        for _, g in ipairs(groupList) do
+            local m = ns.GetCombinedItemMetrics(g.itemID)
+            g._profit = m and m.totalNetProfit or 0
+            g._roi = m and m.roiPct or 0
+            g._value = m and m.totalMarket or 0
+        end
         table.sort(groupList, function(a, b)
+            if sortBy == "profit" and a._profit ~= b._profit then
+                return a._profit > b._profit
+            elseif sortBy == "roi" and a._roi ~= b._roi then
+                return a._roi > b._roi
+            elseif sortBy == "value" and a._value ~= b._value then
+                return a._value > b._value
+            end
             return (a.name or "") < (b.name or "")
         end)
 
@@ -498,11 +513,28 @@ local function RefreshUI()
     end
 
     -- 3. Graph & Editor panel
+    local activeTF = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.timeframe) or "all"
+    local tfLabels = { ["24h"] = "24h v", ["7d"] = "7d v", ["30d"] = "30d v", ["all"] = "All v" }
+    if mainFrame.tfBtn then
+        mainFrame.tfBtn:SetText(tfLabels[activeTF] or "All v")
+    end
+    local activeSort = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.sortBy) or "name"
+    local sortLabels = { name = "Name v", profit = "Profit v", roi = "ROI % v", value = "Value v" }
+    if mainFrame.sortBtn then
+        mainFrame.sortBtn:SetText(sortLabels[activeSort] or "Name v")
+        if sidebarMode == "active" then
+            mainFrame.sortBtn:Show()
+        else
+            mainFrame.sortBtn:Hide()
+        end
+    end
+
     if sidebarMode == "sold" then
         local points = {}
         for _, snap in ipairs(profile.portfolioHistory) do
             table.insert(points, { t = snap.t, value = snap.value })
         end
+        points = ns.FilterPointsByTimeframe(points, activeTF)
         mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
             refLabel = "Total Cost Basis:",
             purchaseBase = totalCostBasis - (totalListingFees or 0),
@@ -529,9 +561,11 @@ local function RefreshUI()
                 rec.roiPct or 0,
                 date("%Y-%m-%d", rec.closedAt or time())
             ))
+            mainFrame.undoSoldBtn:Show()
             mainFrame.deleteSoldBtn:Show()
         else
-            mainFrame.portfolioHint:SetText("Select a sale on the left to inspect or remove it from your Realized P&L.")
+            mainFrame.portfolioHint:SetText("Select a sale on the left to inspect, undo, or remove it.")
+            mainFrame.undoSoldBtn:Hide()
             mainFrame.deleteSoldBtn:Hide()
         end
         mainFrame.portfolioHint:Show()
@@ -539,9 +573,10 @@ local function RefreshUI()
         -- Combined averaged graph across ALL lots of this item
         local combined = ns.GetCombinedItemMetrics(selectedGroupItemID)
         if combined then
+            local pts = ns.FilterPointsByTimeframe(combined.historyPoints, activeTF)
             mainFrame.graph:SetData(
                 string.format("%s (%d Lots, x%d) — Averaged Price vs. Break-Even", combined.name or ("Item #" .. selectedGroupItemID), combined.lotCount, combined.totalQty),
-                combined.historyPoints,
+                pts,
                 combined.breakEvenUnit,
                 {
                     refLabel = "Avg Break-Even (unit):",
@@ -562,6 +597,7 @@ local function RefreshUI()
             ))
         end
         mainFrame.editorPanel:Hide()
+        mainFrame.undoSoldBtn:Hide()
         mainFrame.deleteSoldBtn:Hide()
         mainFrame.portfolioHint:Show()
     elseif selectedLotKey == nil then
@@ -570,6 +606,7 @@ local function RefreshUI()
         for _, snap in ipairs(profile.portfolioHistory) do
             table.insert(points, { t = snap.t, value = snap.value })
         end
+        points = ns.FilterPointsByTimeframe(points, activeTF)
         mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
             refLabel = "Total Cost Basis:",
             purchaseBase = totalCostBasis - (totalListingFees or 0),
@@ -577,6 +614,7 @@ local function RefreshUI()
             includeAHCut = false,
         })
         mainFrame.editorPanel:Hide()
+        mainFrame.undoSoldBtn:Hide()
         mainFrame.deleteSoldBtn:Hide()
         mainFrame.portfolioHint:SetText("Select an investment on the left to view its graph, edit prices, or record a sale.")
         mainFrame.portfolioHint:Show()
@@ -589,6 +627,7 @@ local function RefreshUI()
         for _, snap in ipairs(inv.history or {}) do
             table.insert(points, { t = snap.t, value = snap.price })
         end
+        points = ns.FilterPointsByTimeframe(points, activeTF)
         mainFrame.graph:SetData(
             string.format("%s (x%d) — Unit Price vs. Break-Even", inv.name or ("Item #" .. inv.itemID), qty),
             points,
@@ -601,6 +640,7 @@ local function RefreshUI()
             }
         )
         mainFrame.portfolioHint:Hide()
+        mainFrame.undoSoldBtn:Hide()
         mainFrame.deleteSoldBtn:Hide()
         mainFrame.editorPanel:Show()
 
@@ -707,7 +747,7 @@ local function BuildMainFrame()
     -- Popover 1: Options Cogwheel Menu
     local optionsMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
     optionsMenu:SetFrameStrata("DIALOG")
-    optionsMenu:SetSize(210, 84)
+    optionsMenu:SetSize(222, 132)
     optionsMenu:SetPoint("TOPRIGHT", optionsBtn, "BOTTOMRIGHT", 4, -4)
     StyleMenuPopover(optionsMenu)
     optionsMenu:Hide()
@@ -740,6 +780,34 @@ local function BuildMainFrame()
     cutLabel:SetPoint("LEFT", cutCheck, "RIGHT", 4, 0)
     cutLabel:SetText("Include 5% AH Cut")
     AttachTooltip(cutCheck, "Include 5% AH Cut", "Subtracts WoW's standard 5% Auction House cut from break-even baselines and unrealized net profit.", "ANCHOR_LEFT")
+
+    local tipCheck = CreateFrame("CheckButton", nil, optionsMenu, "UICheckButtonTemplate")
+    tipCheck:SetSize(22, 22)
+    tipCheck:SetPoint("TOPLEFT", cutCheck, "BOTTOMLEFT", 0, -2)
+    tipCheck:SetChecked(ForeverInvestDB.settings.showTooltips ~= false)
+    tipCheck:SetScript("OnClick", function(self)
+        ForeverInvestDB.settings.showTooltips = self:GetChecked() and true or false
+    end)
+    local tipLabel = optionsMenu:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    tipLabel:SetPoint("LEFT", tipCheck, "RIGHT", 4, 0)
+    tipLabel:SetText("Show Item Tooltips")
+    AttachTooltip(tipCheck, "Show Item Tooltips", "Shows held quantity, average buy price, and 5% AH break-even when hovering tracked items in your bags or the Auction House.", "ANCHOR_LEFT")
+
+    local miniCheck = CreateFrame("CheckButton", nil, optionsMenu, "UICheckButtonTemplate")
+    miniCheck:SetSize(22, 22)
+    miniCheck:SetPoint("TOPLEFT", tipCheck, "BOTTOMLEFT", 0, -2)
+    miniCheck:SetChecked(ForeverInvestDB.settings.showMinimapButton ~= false)
+    miniCheck:SetScript("OnClick", function(self)
+        local show = self:GetChecked() and true or false
+        ForeverInvestDB.settings.showMinimapButton = show
+        if ForeverInvestMinimapButton then
+            if show then ForeverInvestMinimapButton:Show() else ForeverInvestMinimapButton:Hide() end
+        end
+    end)
+    local miniLabel = optionsMenu:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    miniLabel:SetPoint("LEFT", miniCheck, "RIGHT", 4, 0)
+    miniLabel:SetText("Show Minimap Button")
+    AttachTooltip(miniCheck, "Show Minimap Button", "Shows or hides the draggable minimap button (supports round and square minimaps).", "ANCHOR_LEFT")
 
     -- Popover 2: Sync Dropdown Menu (to the left of the cogwheel)
     local syncMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -860,13 +928,55 @@ local function BuildMainFrame()
         RefreshUI()
     end)
 
-    f.portfolioBtn = CreateStyledButton(sidebar, 210, 24, "All Investments (Portfolio)")
+    f.portfolioBtn = CreateStyledButton(sidebar, 130, 22, "Portfolio")
     f.portfolioBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
     f.portfolioBtn:SetScript("OnClick", function()
         selectedLotKey = nil
         selectedGroupItemID = nil
         RefreshUI()
     end)
+
+    -- Sidebar Sort Dropdown (Name | Profit | ROI % | Value)
+    f.sortBtn = CreateStyledButton(sidebar, 74, 22, "Name v")
+    f.sortBtn:SetPoint("LEFT", f.portfolioBtn, "RIGHT", 6, 0)
+    AttachTooltip(f.sortBtn, "Sort Investments", "Sort your active investments by Name, Net Profit, ROI %, or Total Market Value.")
+
+    local sortMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    sortMenu:SetFrameStrata("DIALOG")
+    sortMenu:SetSize(128, 126)
+    sortMenu:SetPoint("TOPLEFT", f.sortBtn, "BOTTOMLEFT", 0, -4)
+    StyleMenuPopover(sortMenu)
+    sortMenu:Hide()
+
+    local sortChoices = {
+        { key = "name",   label = "Name (A-Z)" },
+        { key = "profit", label = "Net Profit" },
+        { key = "roi",    label = "ROI %" },
+        { key = "value",  label = "Total Value" },
+    }
+    for i, opt in ipairs(sortChoices) do
+        local b = CreateFrame("Button", nil, sortMenu)
+        b:SetSize(112, 24)
+        b:SetPoint("TOPLEFT", sortMenu, "TOPLEFT", 8, -10 - (i - 1) * 26)
+        local hl = b:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(0.85, 0.70, 0.30, 0.22)
+        local lbl = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("LEFT", b, "LEFT", 6, 0)
+        lbl:SetText(opt.label)
+        b:SetScript("OnClick", function()
+            ForeverInvestDB.settings.sortBy = opt.key
+            sortMenu:Hide()
+            RefreshUI()
+        end)
+    end
+    f.sortBtn:SetScript("OnClick", function()
+        if f.tfMenu then f.tfMenu:Hide() end
+        optionsMenu:Hide()
+        syncMenu:Hide()
+        if sortMenu:IsShown() then sortMenu:Hide() else sortMenu:Show() end
+    end)
+    f.sortMenu = sortMenu
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, sidebar, "UIPanelScrollFrameTemplate")
     scrollFrame:SetPoint("TOPLEFT", f.portfolioBtn, "BOTTOMLEFT", 0, -6)
@@ -878,11 +988,52 @@ local function BuildMainFrame()
     scrollFrame:SetScrollChild(scrollChild)
     f.listScrollChild = scrollChild
 
-    -- Right Panel: Graph
+    -- Right Panel: Graph + Timeframe Dropdown (24h | 7d | 30d | All)
     f.graph = ns.CreateGraphWidget(f)
     f.graph:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 8, 0)
     f.graph:SetPoint("TOPRIGHT", summaryBar, "BOTTOMRIGHT", 0, -8)
     f.graph:SetHeight(292)
+
+    f.tfBtn = CreateStyledButton(f.graph, 62, 18, "All v")
+    f.tfBtn:SetPoint("TOPRIGHT", f.graph, "TOPRIGHT", -8, -5)
+    AttachTooltip(f.tfBtn, "Graph Timeframe", "Filter the graph to the last 24 hours, 7 days, 30 days, or all scan history.")
+
+    local tfMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    tfMenu:SetFrameStrata("DIALOG")
+    tfMenu:SetSize(108, 126)
+    tfMenu:SetPoint("TOPRIGHT", f.tfBtn, "BOTTOMRIGHT", 0, -4)
+    StyleMenuPopover(tfMenu)
+    tfMenu:Hide()
+
+    local tfChoices = {
+        { key = "24h", label = "Last 24h" },
+        { key = "7d",  label = "Last 7 Days" },
+        { key = "30d", label = "Last 30 Days" },
+        { key = "all", label = "All Time" },
+    }
+    for i, opt in ipairs(tfChoices) do
+        local b = CreateFrame("Button", nil, tfMenu)
+        b:SetSize(92, 24)
+        b:SetPoint("TOPLEFT", tfMenu, "TOPLEFT", 8, -10 - (i - 1) * 26)
+        local hl = b:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(0.85, 0.70, 0.30, 0.22)
+        local lbl = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        lbl:SetPoint("LEFT", b, "LEFT", 6, 0)
+        lbl:SetText(opt.label)
+        b:SetScript("OnClick", function()
+            ForeverInvestDB.settings.timeframe = opt.key
+            tfMenu:Hide()
+            RefreshUI()
+        end)
+    end
+    f.tfBtn:SetScript("OnClick", function()
+        sortMenu:Hide()
+        optionsMenu:Hide()
+        syncMenu:Hide()
+        if tfMenu:IsShown() then tfMenu:Hide() else tfMenu:Show() end
+    end)
+    f.tfMenu = tfMenu
 
     -- Right Panel: Selected Item Editor
     local editor = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -962,12 +1113,26 @@ local function BuildMainFrame()
     f.portfolioHint:SetPoint("CENTER", editor, "CENTER", 0, 6)
     f.portfolioHint:SetText("Select an investment on the left to view its graph, edit prices, or record a sale.")
 
-    f.deleteSoldBtn = CreateStyledButton(f, 110, 22, "Remove Entry")
-    f.deleteSoldBtn:SetPoint("TOP", f.portfolioHint, "BOTTOM", 0, -6)
+    f.undoSoldBtn = CreateStyledButton(f, 92, 22, "Undo Sale")
+    f.undoSoldBtn:SetPoint("TOP", f.portfolioHint, "BOTTOM", -54, -6)
+    f.undoSoldBtn.label:SetTextColor(1.0, 0.82, 0.0)
+    AttachTooltip(f.undoSoldBtn, "Undo Sale", "Reverses this sale's Realized P&L AND restores the sold quantity and fees back into the active lot.")
+    f.undoSoldBtn:SetScript("OnClick", function()
+        if selectedSoldIndex then
+            ns.RemoveSoldHistory(selectedSoldIndex, true)
+            selectedSoldIndex = nil
+            RefreshUI()
+        end
+    end)
+    f.undoSoldBtn:Hide()
+
+    f.deleteSoldBtn = CreateStyledButton(f, 102, 22, "Remove Entry")
+    f.deleteSoldBtn:SetPoint("LEFT", f.undoSoldBtn, "RIGHT", 8, 0)
     f.deleteSoldBtn.label:SetTextColor(1.0, 0.45, 0.45)
+    AttachTooltip(f.deleteSoldBtn, "Remove Entry", "Removes this sale from history and reverses its Realized P&L without changing your current open quantity.")
     f.deleteSoldBtn:SetScript("OnClick", function()
         if selectedSoldIndex then
-            ns.RemoveSoldHistory(selectedSoldIndex)
+            ns.RemoveSoldHistory(selectedSoldIndex, false)
             selectedSoldIndex = nil
             RefreshUI()
         end
@@ -1179,6 +1344,8 @@ local function BuildMainFrame()
         HideSuggestions()
         if f.optionsMenu then f.optionsMenu:Hide() end
         if f.syncMenu then f.syncMenu:Hide() end
+        if f.sortMenu then f.sortMenu:Hide() end
+        if f.tfMenu then f.tfMenu:Hide() end
     end)
     f:Hide()
 
@@ -1526,8 +1693,66 @@ ShowRecordSalePopup = function(lotKey)
 end
 
 --------------------------------------------------------------------------------
--- Minimap Button
+-- Item Tooltip Integration (Bag / AH Hover: Held Qty, Avg Buy, 5% Break-Even)
 --------------------------------------------------------------------------------
+
+local function AddInvestmentTooltipLines(tooltip, itemID)
+    if not tooltip or not itemID then return end
+    if ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.showTooltips == false then
+        return
+    end
+    local summary = ns.GetTooltipSummary(itemID)
+    if not summary then
+        return
+    end
+
+    local roiColor = summary.roiPct >= 0 and "|cff3ddc84" or "|cfff05c5c"
+    tooltip:AddLine(" ")
+    tooltip:AddDoubleLine(
+        string.format("|cffffd100ForeverInvest|r |cffaaaaaa(x%d)|r", summary.totalQty),
+        string.format("%s%+.1f%%|r", roiColor, summary.roiPct)
+    )
+    tooltip:AddDoubleLine(
+        "  Avg Buy: " .. ns.FormatMoney(summary.avgBuyUnit),
+        "Break-Even (5%): " .. ns.FormatMoney(summary.breakEven5Pct),
+        0.82, 0.85, 0.90, 1.0, 0.82, 0.35
+    )
+end
+
+local function InitItemTooltips()
+    if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall
+        and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item then
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
+            if data and data.id then
+                AddInvestmentTooltipLines(tooltip, data.id)
+            end
+        end)
+    elseif GameTooltip and GameTooltip.HookScript then
+        GameTooltip:HookScript("OnTooltipSetItem", function(self)
+            if self.GetItem then
+                local _, link = self:GetItem()
+                local itemID = ns.ExtractItemID(link)
+                if itemID then
+                    AddInvestmentTooltipLines(self, itemID)
+                end
+            end
+        end)
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Draggable Minimap Button (Round & Square Minimap Aware: Leatrix, ElvUI, etc.)
+--------------------------------------------------------------------------------
+
+local function IsSquareMinimap()
+    if type(GetMinimapShape) == "function" then
+        local shape = GetMinimapShape()
+        if shape and shape ~= "ROUND" then
+            return true
+        end
+    end
+    return false
+end
 
 local function CreateMinimapButton()
     if not Minimap then
@@ -1539,6 +1764,7 @@ local function CreateMinimapButton()
     btn:SetFrameStrata("MEDIUM")
     btn:SetFrameLevel(8)
     btn:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+    btn:RegisterForDrag("LeftButton")
 
     local bg = btn:CreateTexture(nil, "BACKGROUND")
     bg:SetSize(20, 20)
@@ -1552,11 +1778,43 @@ local function CreateMinimapButton()
 
     local function UpdatePosition()
         local angle = math.rad(ForeverInvestDB.settings.minimapAngle or 215)
-        local radius = 80
-        btn:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
+        local cosA, sinA = math.cos(angle), math.sin(angle)
+        local halfW = (Minimap:GetWidth() or 140) / 2 + 8
+        local halfH = (Minimap:GetHeight() or 140) / 2 + 8
+        local x, y
+        if IsSquareMinimap() then
+            -- Project unit vector onto the square perimeter cleanly (matches Leatrix Plus / ElvUI / LibDBIcon)
+            local scale = math.max(math.abs(cosA), math.abs(sinA))
+            if scale < 0.001 then scale = 1 end
+            x = (cosA / scale) * halfW
+            y = (sinA / scale) * halfH
+        else
+            x = cosA * halfW
+            y = sinA * halfH
+        end
+        btn:ClearAllPoints()
+        btn:SetPoint("CENTER", Minimap, "CENTER", x, y)
     end
 
     UpdatePosition()
+
+    btn:SetScript("OnDragStart", function(self)
+        self:SetScript("OnUpdate", function()
+            if not GetCursorPosition or not Minimap.GetCenter then return end
+            local cx, cy = GetCursorPosition()
+            local scale = Minimap:GetEffectiveScale() or 1
+            local mx, my = Minimap:GetCenter()
+            if mx and my then
+                local deg = math.deg(math.atan2((cy / scale) - my, (cx / scale) - mx))
+                ForeverInvestDB.settings.minimapAngle = deg
+                UpdatePosition()
+            end
+        end)
+    end)
+
+    btn:SetScript("OnDragStop", function(self)
+        self:SetScript("OnUpdate", nil)
+    end)
 
     btn:SetScript("OnClick", function()
         local f = BuildMainFrame()
@@ -1569,13 +1827,18 @@ local function CreateMinimapButton()
 
     btn:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("ForeverInvest", 0.31, 0.82, 0.77)
-        GameTooltip:AddLine("Click to toggle investment graph", 0.85, 0.88, 0.92)
+        GameTooltip:AddLine("ForeverInvest", 1.0, 0.82, 0.0)
+        GameTooltip:AddLine("Left-click to toggle window", 0.88, 0.88, 0.88)
+        GameTooltip:AddLine("Drag to move around minimap", 0.65, 0.68, 0.74)
         GameTooltip:Show()
     end)
     btn:SetScript("OnLeave", function()
         GameTooltip:Hide()
     end)
+
+    if ForeverInvestDB.settings.showMinimapButton == false then
+        btn:Hide()
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -1585,6 +1848,7 @@ end
 function ns.InitUI()
     ns.RegisterDataCallback(RefreshUI)
     CreateMinimapButton()
+    InitItemTooltips()
 
     SLASH_FOREVERINVEST1 = "/fi"
     SLASH_FOREVERINVEST2 = "/invest"

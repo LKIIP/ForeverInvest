@@ -1,15 +1,31 @@
-# ForeverInvest (WoW Forever)
+# ForeverInvest
 
-Lightweight **World of Warcraft: Forever** add-ons for tracking and graphing personal Auction House investments using **Auctionator** scan data.
+A lightweight **World of Warcraft: Forever** add-on for tracking and graphing your Auction House investments using your existing **Auctionator** scans.
+
+## What It Does
+- **Stock-Style Profit Graphs:** Track your total wealth over time or click any item to view its market price against your break-even line, with timeframe filtering (`24h`, `7d`, `30d`, `All`).
+- **Separate Lots & Averaged View:** Each purchase is tracked as its own lot with its own buy price. Multiple lots of the same item fold neatly under a dropdown so you can view either the combined average or individual lots.
+- **AH-Close Buy Prompt:** Items you buy at the Auction House are buffered until you close the AH, then shown in a simple checklist (all unchecked by default) so normal buys don't clutter your portfolio.
+- **Automatic Sales, Lost Fees & Undo:** Looting AH sale mail records partial or full sales with exact 5% AH cuts; expired or canceled return mail adds lost deposits to your cost basis. You can also record manual sales (with a Direct Trade option) and undo any sale from the **Sold** tab.
+- **Item Tooltips:** Hovering a tracked item in your bags or at the Auction House shows your held quantity, average buy price, and break-even price (including the 5% AH cut).
+- **Easy Adding & Sorting:** Add items by **Alt-clicking** them, searching by name, or entering an Item ID. Sort your list by Name, Profit, ROI %, or Total Value.
+- **Cross-Character & Guild Sync:** Shared across all characters on the same realm and faction, with one-click targeted AH scans and optional guild price syncing.
+- **Draggable Minimap Button:** Works on both round and square minimaps (Leatrix Plus, ElvUI, etc.) and can be hidden in the Options cogwheel.
 
 ## Included Add-Ons
-- **`ForeverInvest/`** — Main add-on: portfolio & per-item profit graphs, AH-close purchase checklist, manual purchase price & listing fee overrides, 5% AH cut toggle, Alt-click & item name autocomplete, cross-character attribution, targeted Auctionator scans (`/fi scan`), and on-request guild scan syncing (`/fi guildsync`).
-- **`ForeverInvestSync/`** — Optional zero-UI companion add-on for guildmates who run Auctionator and want to share scan prices on request without installing the investment UI.
+- **`ForeverInvest/`** — The main investment tracker.
+- **`ForeverInvestSync/`** — Optional zero-UI companion add-on for guildmates who run Auctionator and want to share their scans with you on request.
 
 ## Installation
-1. Download the repository (Code → Download ZIP) or grab the latest release.
-2. Copy `ForeverInvest/` (and optionally `ForeverInvestSync/` for guildmates) into:
+1. Download the repository (**Code → Download ZIP**) or grab the latest release.
+2. Copy `ForeverInvest/` (and optionally `ForeverInvestSync/`) into:
    ```
    World of Warcraft\_forever_\Interface\AddOns\
    ```
-3. Ensure **Auctionator** is enabled and open the UI in-game with `/fi` or `/invest`.
+3. Make sure **Auctionator** is enabled.
+
+## Commands
+- `/fi` or `/invest` — Open or close the ForeverInvest window.
+- `/fi scan` — Scan only your tracked investments through Auctionator (AH must be open).
+- `/fi guildsync` — Pull newer prices for your tracked items from online guildmates.
+- `/fisync` — Check or toggle the optional `ForeverInvestSync` companion add-on.
