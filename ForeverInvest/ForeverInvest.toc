@@ -1,4 +1,4 @@
-## Interface: 16001, 11507, 110007
+## Interface: 16001
 ## Title: ForeverInvest
 ## Notes: Exclusively tracks and graphs your WoW Forever investments using Auctionator price scans.
 ## Author: ForeverInvest
