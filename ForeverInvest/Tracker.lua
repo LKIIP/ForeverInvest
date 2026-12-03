@@ -398,13 +398,18 @@ local function InspectMailboxTake(mailIndex, attachIndex)
     end
 
     -- Use pre-loot snapshot when available (hooksecurefunc runs AFTER TakeInboxMoney mutates the slot)
-    local mail = inboxCache[mailIndex] or ReadMailSlot(mailIndex)
+    local cached = inboxCache[mailIndex]
+    local mail = cached or ReadMailSlot(mailIndex)
     if not mail or not mail.subject then
         return
     end
 
     -- 1. Successful AH Sale mail
     if mail.invoice and mail.invoice.invoiceType == "seller" and mail.invoice.itemName then
+        -- If we have a pre-loot snapshot and it had 0 copper attached, it's an already-looted receipt -> ignore
+        if cached and (cached.money or 0) <= 0 then
+            return
+        end
         local inv = mail.invoice
         local itemID = ns.FindTrackedItemByName(inv.itemName)
         if itemID then
@@ -415,6 +420,9 @@ local function InspectMailboxTake(mailIndex, attachIndex)
                 return
             end
             processedMailKeys[sig] = true
+            if cached then
+                cached.money = 0
+            end
 
             if gross <= 0 then
                 return
