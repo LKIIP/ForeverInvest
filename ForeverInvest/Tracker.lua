@@ -251,10 +251,11 @@ local function HookModernAH()
 end
 
 --------------------------------------------------------------------------------
--- Mailbox Hooks: Auto-Record AH Sales & Lost Fees on Returned Unsold Auctions
+-- Mailbox Hooks: Pre-Loot Inbox Cache + Auto-Record AH Sales & Lost Deposits
 --------------------------------------------------------------------------------
 
 local processedMailKeys = {}
+local inboxCache = {} -- Snapshot captured on MAIL_SHOW / MAIL_INBOX_UPDATE before TakeInboxMoney mutates slot
 
 local function IsAuctionReturnSubject(subject)
     if type(subject) ~= "string" or subject == "" then
@@ -293,81 +294,175 @@ local function EstimateFallbackDeposit(itemID, qty)
     return math.max(100, math.floor(sellPrice * 0.30 * math.max(1, qty) + 0.5))
 end
 
-local function InspectMailboxTake(mailIndex, attachIndex)
-    if not IsAutoTrackEnabled() or not mailIndex or not GetInboxHeaderInfo then
-        return
+local function ReadMailSlot(mailIndex)
+    if not mailIndex or not GetInboxHeaderInfo then
+        return nil
     end
-
     local _, _, sender, subject, money, _, _, hasItem = GetInboxHeaderInfo(mailIndex)
     if not subject then
-        return
+        return nil
     end
 
-    -- 1. Successful AH Sale mail
+    local entry = {
+        sender = sender,
+        subject = subject,
+        money = money or 0,
+        hasItem = hasItem or 0,
+        attachments = {},
+    }
+
     if type(GetInboxInvoiceInfo) == "function" then
-        local invoiceType, itemName, _, bid, buyout, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(mailIndex)
-        if invoiceType == "seller" and itemName then
-            local itemID = ns.FindTrackedItemByName(itemName)
-            if itemID then
-                local sig = string.format("SALE:%d:%s:%d:%d", mailIndex, itemName, money or 0, count or 1)
-                if processedMailKeys[sig] then
-                    return
-                end
-                processedMailKeys[sig] = true
+        local invoiceType, itemName, playerName, bid, buyout, deposit, consignment, _, _, _, count, commerceAuction = GetInboxInvoiceInfo(mailIndex)
+        if invoiceType then
+            entry.invoice = {
+                invoiceType = invoiceType,
+                itemName = itemName,
+                playerName = playerName,
+                bid = tonumber(bid) or 0,
+                buyout = tonumber(buyout) or 0,
+                deposit = tonumber(deposit) or 0,
+                consignment = tonumber(consignment) or 0,
+                count = math.max(1, tonumber(count) or 1),
+                commerceAuction = commerceAuction and true or false,
+            }
+        end
+    end
 
-                local qty = math.max(1, tonumber(count) or 1)
-                local gross = (buyout and buyout > 0 and buyout)
-                    or (bid and bid > 0 and bid)
-                    or math.max(0, (money or 0) + (consignment or 0) - (deposit or 0))
-                local unitPrice = math.floor((gross / qty) + 0.5)
-
-                local ok, info = ns.RecordSaleByItemID(itemID, qty, unitPrice, {
-                    source = "ah",
-                    explicitAHCut = consignment or 0,
-                    refundedDeposit = deposit or 0,
-                })
-                if ok and info then
-                    local name, link = ns.GetItemInfoSafe(itemID)
-                    local pColor = info.saleProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
-                    print(string.format(
-                        "|cff4fd1c5[ForeverInvest]|r Sold %dx %s @ %s ea — Realized: %s%s|r%s",
-                        info.qty,
-                        link or name or ("Item #" .. itemID),
-                        ns.FormatMoney(unitPrice),
-                        pColor,
-                        ns.FormatMoney(info.saleProfit, true),
-                        info.archived and " |cff8b95a5(Moved to Sold)|r" or ""
-                    ))
-                end
-                return
+    if entry.hasItem > 0 and GetInboxItemLink then
+        local maxAttach = ATTACHMENTS_MAX_RECEIVE or 12
+        for i = 1, maxAttach do
+            local link = GetInboxItemLink(mailIndex, i)
+            if link then
+                local _, _, _, count = GetInboxItem(mailIndex, i)
+                entry.attachments[i] = {
+                    link = link,
+                    itemID = ns.ExtractItemID(link),
+                    count = math.max(1, tonumber(count) or 1),
+                }
             end
         end
     end
 
+    return entry
+end
+
+local function RefreshInboxCache()
+    inboxCache = {}
+    if type(GetInboxNumItems) ~= "function" then
+        return
+    end
+    local numItems = GetInboxNumItems() or 0
+    for i = 1, numItems do
+        local slot = ReadMailSlot(i)
+        if slot then
+            inboxCache[i] = slot
+        end
+    end
+end
+
+local function ComputeGrossSaleCopper(mailMoney, inv)
+    local bid = inv.bid or 0
+    local buyout = inv.buyout or 0
+    local deposit = inv.deposit or 0
+    local consignment = inv.consignment or 0
+
+    -- Prefer explicit buyout / bid when populated by the client
+    local gross = 0
+    if buyout > 0 then
+        gross = buyout
+    elseif bid > 0 then
+        gross = bid
+    end
+
+    -- Fallback: reconstruct from pre-loot attached money (money = gross - consignment + deposit)
+    if gross <= 0 and mailMoney and mailMoney > 0 then
+        local fromMoney = mailMoney + consignment - deposit
+        if fromMoney > 0 then
+            gross = fromMoney
+        end
+    end
+
+    -- Sanity guard against WoW's 5% AH consignment cut:
+    -- If money/bid/buyout were cleared before our post-hook ran (or commodity invoice omitted them),
+    -- consignment is always 5% of gross -> gross = consignment * 20.
+    if consignment > 0 and gross < (consignment * 10) then
+        gross = consignment * 20
+    end
+
+    return math.max(0, math.floor(gross + 0.5))
+end
+
+local function InspectMailboxTake(mailIndex, attachIndex)
+    if not IsAutoTrackEnabled() or not mailIndex then
+        return
+    end
+
+    -- Use pre-loot snapshot when available (hooksecurefunc runs AFTER TakeInboxMoney mutates the slot)
+    local mail = inboxCache[mailIndex] or ReadMailSlot(mailIndex)
+    if not mail or not mail.subject then
+        return
+    end
+
+    -- 1. Successful AH Sale mail
+    if mail.invoice and mail.invoice.invoiceType == "seller" and mail.invoice.itemName then
+        local inv = mail.invoice
+        local itemID = ns.FindTrackedItemByName(inv.itemName)
+        if itemID then
+            local gross = ComputeGrossSaleCopper(mail.money, inv)
+            local qty = math.max(1, inv.count or 1)
+            local sig = string.format("SALE:%d:%s:%d:%d:%d", mailIndex, inv.itemName, gross, inv.consignment or 0, qty)
+            if processedMailKeys[sig] then
+                return
+            end
+            processedMailKeys[sig] = true
+
+            if gross <= 0 then
+                return
+            end
+
+            local unitPrice = math.floor((gross / qty) + 0.5)
+            local ok, info = ns.RecordSaleByItemID(itemID, qty, unitPrice, {
+                source = "ah",
+                explicitAHCut = inv.consignment or 0,
+                refundedDeposit = inv.deposit or 0,
+            })
+            if ok and info then
+                local name, link = ns.GetItemInfoSafe(itemID)
+                local pColor = info.saleProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                print(string.format(
+                    "|cff4fd1c5[ForeverInvest]|r Sold %dx %s @ %s ea — Realized: %s%s|r%s",
+                    info.qty,
+                    link or name or ("Item #" .. itemID),
+                    ns.FormatMoney(unitPrice),
+                    pColor,
+                    ns.FormatMoney(info.saleProfit, true),
+                    info.archived and " |cff8b95a5(Closed)|r" or ""
+                ))
+            end
+            return
+        end
+    end
+
     -- 2. Expired or Canceled AH return mail -> lock lost deposit into listingFee
-    if hasItem and hasItem > 0 and IsAuctionReturnSubject(subject) and GetInboxItemLink then
+    if (mail.hasItem or 0) > 0 and IsAuctionReturnSubject(mail.subject) then
         local startIdx = attachIndex or 1
         local endIdx = attachIndex or (ATTACHMENTS_MAX_RECEIVE or 12)
         for i = startIdx, endIdx do
-            local link = GetInboxItemLink(mailIndex, i)
-            if link then
-                local itemID = ns.ExtractItemID(link)
-                if itemID and ns.HasTrackedItem(itemID) then
-                    local _, _, _, count = GetInboxItem(mailIndex, i)
-                    local qty = math.max(1, tonumber(count) or 1)
-                    local sig = string.format("RET:%d:%d:%d:%d:%s", mailIndex, i, itemID, qty, sender or "")
-                    if not processedMailKeys[sig] then
-                        processedMailKeys[sig] = true
-                        local fallback = EstimateFallbackDeposit(itemID, qty)
-                        local recorded, lostFee = ns.RecordReturnedListing(itemID, qty, fallback)
-                        if recorded and lostFee > 0 then
-                            print(string.format(
-                                "|cff4fd1c5[ForeverInvest]|r Returned unsold %dx %s — added %s lost listing fee.",
-                                qty,
-                                link,
-                                ns.FormatMoney(lostFee)
-                            ))
-                        end
+            local att = mail.attachments and mail.attachments[i]
+            if att and att.itemID and ns.HasTrackedItem(att.itemID) then
+                local qty = att.count or 1
+                local sig = string.format("RET:%d:%d:%d:%d:%s", mailIndex, i, att.itemID, qty, mail.sender or "")
+                if not processedMailKeys[sig] then
+                    processedMailKeys[sig] = true
+                    local fallback = EstimateFallbackDeposit(att.itemID, qty)
+                    local recorded, lostFee = ns.RecordReturnedListing(att.itemID, qty, fallback)
+                    if recorded and lostFee > 0 then
+                        print(string.format(
+                            "|cff4fd1c5[ForeverInvest]|r Returned unsold %dx %s — added %s lost listing fee.",
+                            qty,
+                            att.link or ("Item #" .. att.itemID),
+                            ns.FormatMoney(lostFee)
+                        ))
                     end
                 end
             end
@@ -400,12 +495,17 @@ function ns.InitTracker()
 
     local eventFrame = CreateFrame("Frame")
     eventFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
+    eventFrame:RegisterEvent("MAIL_SHOW")
+    eventFrame:RegisterEvent("MAIL_INBOX_UPDATE")
     eventFrame:RegisterEvent("MAIL_CLOSED")
     eventFrame:SetScript("OnEvent", function(_, event)
         if event == "AUCTION_HOUSE_CLOSED" then
             FlushSessionPurchases()
+        elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
+            RefreshInboxCache()
         elseif event == "MAIL_CLOSED" then
             processedMailKeys = {}
+            inboxCache = {}
         end
     end)
 end

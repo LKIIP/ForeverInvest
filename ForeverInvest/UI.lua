@@ -135,11 +135,11 @@ local function RefreshUI()
     ))
 
     if ns.IsAuctionatorAvailable() then
-        mainFrame.statusDot:SetText("|cff3ddc84●|r")
+        mainFrame.statusDot:SetTexture("Interface\\COMMON\\Indicator-Green")
         mainFrame.statusBtn.statusTitle = "Auctionator Connected"
         mainFrame.statusBtn.statusDesc = "Reading live market prices from Auctionator."
     else
-        mainFrame.statusDot:SetText("|cfff05c5c●|r")
+        mainFrame.statusDot:SetTexture("Interface\\COMMON\\Indicator-Red")
         mainFrame.statusBtn.statusTitle = "Auctionator Not Found"
         mainFrame.statusBtn.statusDesc = "Enable Auctionator to load market prices and run scans."
     end
@@ -455,7 +455,8 @@ local function RefreshUI()
             row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
 
             row.icon:SetTexture(rec.icon or 134400)
-            row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", rec.name or ("Item #" .. (rec.itemID or 0)), rec.totalSoldQty or 0))
+            local tag = rec.isPartial and "|cffffd100[P]|r " or ""
+            row.nameText:SetText(string.format("%s%s |cff8b95a5x%d|r", tag, rec.name or ("Item #" .. (rec.itemID or 0)), rec.totalSoldQty or 0))
 
             local p = rec.realizedProfit or 0
             local c = p >= 0 and "|cff3ddc84" or "|cfff05c5c"
@@ -513,10 +514,16 @@ local function RefreshUI()
             local rec = profile.soldHistory[selectedSoldIndex]
             local p = rec.realizedProfit or 0
             local c = p >= 0 and "|cff3ddc84" or "|cfff05c5c"
+            local kind = rec.isPartial and "Partial Sale" or "Closed Trade"
+            local unitNote = (rec.unitSalePrice and rec.unitSalePrice > 0)
+                and (" @ " .. ns.FormatMoneyShort(rec.unitSalePrice) .. " ea")
+                or ""
             mainFrame.portfolioHint:SetText(string.format(
-                "Closed Trade: %s (x%d)  |  Realized: %s%s (%+.1f%%)|r  |  Closed %s",
+                "%s: %s (x%d%s)  |  Realized: %s%s (%+.1f%%)|r  |  %s",
+                kind,
                 rec.name or "Item",
                 rec.totalSoldQty or 0,
+                unitNote,
                 c,
                 ns.FormatMoney(p, true),
                 rec.roiPct or 0,
@@ -524,7 +531,7 @@ local function RefreshUI()
             ))
             mainFrame.deleteSoldBtn:Show()
         else
-            mainFrame.portfolioHint:SetText("Select a completed trade on the left to inspect its realized profit.")
+            mainFrame.portfolioHint:SetText("Select a sale on the left to inspect or remove it from your Realized P&L.")
             mainFrame.deleteSoldBtn:Hide()
         end
         mainFrame.portfolioHint:Show()
@@ -665,10 +672,12 @@ local function BuildMainFrame()
     title:SetText("|cffffd100ForeverInvest|r")
 
     local statusBtn = CreateFrame("Button", nil, f)
-    statusBtn:SetSize(18, 18)
+    statusBtn:SetSize(16, 16)
     statusBtn:SetPoint("LEFT", title, "RIGHT", 6, 0)
-    f.statusDot = statusBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    f.statusDot = statusBtn:CreateTexture(nil, "OVERLAY")
+    f.statusDot:SetSize(14, 14)
     f.statusDot:SetPoint("CENTER")
+    f.statusDot:SetTexture("Interface\\COMMON\\Indicator-Green")
     statusBtn.statusTitle = "Auctionator Status"
     statusBtn.statusDesc = ""
     statusBtn:SetScript("OnEnter", function(self)

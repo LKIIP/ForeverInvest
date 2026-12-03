@@ -477,6 +477,40 @@ local function MigrateLegacyInvestments(profile)
             profile.investments[lotKey] = inv
         end
     end
+
+    -- Backfill any pre-existing partial sales on open lots into soldHistory so they are visible & removable
+    for lotKey, inv in pairs(profile.investments) do
+        if inv.sales and #inv.sales > 0 then
+            for _, s in ipairs(inv.sales) do
+                if not s._inHistory then
+                    s._inHistory = true
+                    local sCost = (s.allocatedBuyCost or 0) + (s.allocatedFee or 0)
+                    local sProfit = s.profit or 0
+                    local sProceeds = (s.gross or 0) - (s.ahCut or 0)
+                    local roi = sCost > 0 and ((sProfit / sCost) * 100) or 0
+                    table.insert(profile.soldHistory, 1, {
+                        itemID = inv.itemID,
+                        lotKey = lotKey,
+                        name = inv.name,
+                        link = inv.link,
+                        icon = inv.icon,
+                        isPartial = true,
+                        totalSoldQty = s.qty or 0,
+                        unitSalePrice = s.unitPrice or 0,
+                        avgBuyPrice = inv.purchasePrice or 0,
+                        realizedProceeds = sProceeds,
+                        realizedCost = sCost,
+                        realizedProfit = sProfit,
+                        roiPct = roi,
+                        source = s.source or "manual",
+                        closedBy = s.soldBy,
+                        closedByClass = s.soldByClass,
+                        closedAt = s.t or time(),
+                    })
+                end
+            end
+        end
+    end
 end
 
 function ns.GetProfile()
@@ -850,7 +884,7 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
     inv.totalSoldQty = (inv.totalSoldQty or 0) + actualQty
 
     inv.sales = inv.sales or {}
-    table.insert(inv.sales, {
+    local saleRecord = {
         t = now,
         qty = actualQty,
         unitPrice = unitSalePriceCopper,
@@ -863,41 +897,45 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
         directTrade = opts.directTrade and true or false,
         soldBy = charName,
         soldByClass = charClass,
-    })
+        _inHistory = true,
+    }
+    table.insert(inv.sales, saleRecord)
 
     -- Update profile-level realized totals
     profile.realizedCash = (profile.realizedCash or 0) + netProceeds
     profile.realizedCost = (profile.realizedCost or 0) + allocatedTotalCost
     profile.realizedProfit = (profile.realizedProfit or 0) + saleProfit
 
-    local archived = false
-    if inv.quantity <= 0 then
-        local totalCost = inv.realizedCost or allocatedTotalCost
-        local roiPct = totalCost > 0 and ((inv.realizedProfit / totalCost) * 100) or 0
-        table.insert(profile.soldHistory, 1, {
-            itemID = inv.itemID,
-            name = inv.name,
-            link = inv.link,
-            icon = inv.icon,
-            totalSoldQty = inv.totalSoldQty,
-            avgBuyPrice = inv.purchasePrice,
-            realizedProceeds = inv.realizedProceeds,
-            realizedCost = totalCost,
-            realizedProfit = inv.realizedProfit,
-            roiPct = roiPct,
-            addedBy = inv.addedBy,
-            addedByClass = inv.addedByClass,
-            closedBy = charName,
-            closedByClass = charClass,
-            purchasedAt = inv.purchasedAt,
-            closedAt = now,
-            sales = inv.sales,
-        })
-        if #profile.soldHistory > 200 then
-            table.remove(profile.soldHistory)
-        end
+    local archived = (inv.quantity <= 0)
+    local saleRoiPct = allocatedTotalCost > 0 and ((saleProfit / allocatedTotalCost) * 100) or 0
+    table.insert(profile.soldHistory, 1, {
+        itemID = inv.itemID,
+        lotKey = lotKey,
+        name = inv.name,
+        link = inv.link,
+        icon = inv.icon,
+        isPartial = not archived,
+        totalSoldQty = actualQty,
+        unitSalePrice = unitSalePriceCopper,
+        avgBuyPrice = inv.purchasePrice,
+        realizedProceeds = netProceeds,
+        realizedCost = allocatedTotalCost,
+        realizedProfit = saleProfit,
+        roiPct = saleRoiPct,
+        source = opts.source or "manual",
+        addedBy = inv.addedBy,
+        addedByClass = inv.addedByClass,
+        closedBy = charName,
+        closedByClass = charClass,
+        purchasedAt = inv.purchasedAt,
+        closedAt = now,
+    })
+    if #profile.soldHistory > 200 then
+        table.remove(profile.soldHistory)
+    end
+
+    if archived then
         profile.investments[lotKey] = nil
-        archived = true
     end
 
     if not opts.skipRefresh then
@@ -977,12 +1015,28 @@ end
 
 function ns.RemoveSoldHistory(index)
     local profile = ns.GetProfile()
-    if profile.soldHistory and profile.soldHistory[index] then
-        table.remove(profile.soldHistory, index)
-        ns.NotifyDataChanged()
-        return true
+    local rec = profile.soldHistory and profile.soldHistory[index]
+    if not rec then
+        return false
     end
-    return false
+
+    -- Subtract removed sale's realized amounts so deleting a bad/accidental sale fixes Realized P&L cleanly
+    profile.realizedCash = (profile.realizedCash or 0) - (rec.realizedProceeds or 0)
+    profile.realizedCost = (profile.realizedCost or 0) - (rec.realizedCost or 0)
+    profile.realizedProfit = (profile.realizedProfit or 0) - (rec.realizedProfit or 0)
+
+    if rec.lotKey and profile.investments[rec.lotKey] then
+        local inv = profile.investments[rec.lotKey]
+        inv.realizedProfit = (inv.realizedProfit or 0) - (rec.realizedProfit or 0)
+        inv.realizedProceeds = (inv.realizedProceeds or 0) - (rec.realizedProceeds or 0)
+        inv.realizedCost = (inv.realizedCost or 0) - (rec.realizedCost or 0)
+        inv.totalSoldQty = math.max(0, (inv.totalSoldQty or 0) - (rec.totalSoldQty or 0))
+    end
+
+    table.remove(profile.soldHistory, index)
+    ns.RecordPortfolioSnapshot(time())
+    ns.NotifyDataChanged()
+    return true
 end
 
 function ns.IsAHCutEnabled()
