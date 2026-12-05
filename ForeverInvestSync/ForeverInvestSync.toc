@@ -1,7 +1,7 @@
-## Interface: 16001, 11507, 110007
+## Interface: 16001
 ## Title: ForeverInvestSync
 ## Notes: Lightweight zero-UI companion add-on that shares your Auctionator scan prices with guildmates using ForeverInvest on request.
-## Author: ForeverInvest
+## Author: LKIIP
 ## Version: 1.0.0
 ## OptionalDeps: Auctionator, ForeverInvest
 ## SavedVariables: ForeverInvestSyncDB
