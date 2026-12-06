@@ -205,6 +205,19 @@ function ns.CreateGraphWidget(parent)
                             local periodLbl = d.isDailyBucket and "Day Profit:" or (d.isMergedBucket and "Period Profit:" or "This Trade:")
                             GameTooltip:AddDoubleLine(periodLbl, ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
                         end
+                        if d.topSellers and #d.topSellers > 0 then
+                            GameTooltip:AddLine(" ")
+                            GameTooltip:AddLine("Top Sellers:", 1.0, 0.82, 0.0)
+                            for _, s in ipairs(d.topSellers) do
+                                local sc = (s.profit or 0) >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                                GameTooltip:AddDoubleLine(
+                                    string.format("  %s x%d", s.name or "Item", s.qty or 0),
+                                    ns.FormatMoney(s.profit or 0, true),
+                                    0.85, 0.88, 0.92,
+                                    sc[1], sc[2], sc[3]
+                                )
+                            end
+                        end
                     end
                     GameTooltip:Show()
                     return
@@ -461,6 +474,7 @@ function ns.CreateGraphWidget(parent)
                     isDailyBucket = coords[i].raw and coords[i].raw.isDailyBucket,
                     isMergedBucket = coords[i].raw and coords[i].raw.isMergedBucket,
                     dayCount = coords[i].raw and coords[i].raw.dayCount,
+                    topSellers = coords[i].raw and coords[i].raw.topSellers,
                     sx = coords[i].x,
                     sy = coords[i].y,
                     plotLeft = plotLeft,

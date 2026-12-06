@@ -553,13 +553,22 @@ function ns.GetProfile()
             local dayStart = math.floor((rec.closedAt or time()) / 86400) * 86400
             local b = p.dailyRealized[dayStart]
             if not b then
-                b = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0 }
+                b = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0, byItem = {} }
                 p.dailyRealized[dayStart] = b
             end
             b.profit = b.profit + (rec.realizedProfit or 0)
             b.cost = b.cost + (rec.realizedCost or 0)
             b.proceeds = b.proceeds + (rec.realizedProceeds or 0)
             b.count = b.count + 1
+            b.byItem = b.byItem or {}
+            local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+            local it = b.byItem[iName]
+            if not it then
+                it = { name = iName, qty = 0, profit = 0 }
+                b.byItem[iName] = it
+            end
+            it.qty = it.qty + (rec.totalSoldQty or 0)
+            it.profit = it.profit + (rec.realizedProfit or 0)
         end
     end
     return p
@@ -937,13 +946,22 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
     profile.dailyRealized = profile.dailyRealized or {}
     local dayBucket = profile.dailyRealized[dayStart]
     if not dayBucket then
-        dayBucket = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0 }
+        dayBucket = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0, byItem = {} }
         profile.dailyRealized[dayStart] = dayBucket
     end
     dayBucket.profit = dayBucket.profit + saleProfit
     dayBucket.cost = dayBucket.cost + allocatedTotalCost
     dayBucket.proceeds = dayBucket.proceeds + netProceeds
     dayBucket.count = dayBucket.count + 1
+    dayBucket.byItem = dayBucket.byItem or {}
+    local iName = inv.name or ("Item #" .. tostring(inv.itemID or 0))
+    local it = dayBucket.byItem[iName]
+    if not it then
+        it = { name = iName, qty = 0, profit = 0 }
+        dayBucket.byItem[iName] = it
+    end
+    it.qty = it.qty + actualQty
+    it.profit = it.profit + saleProfit
 
     local archived = (inv.quantity <= 0)
     local saleRoiPct = allocatedTotalCost > 0 and ((saleProfit / allocatedTotalCost) * 100) or 0
@@ -1073,6 +1091,15 @@ function ns.RemoveSoldHistory(index, restoreQty)
             b.cost = b.cost - (rec.realizedCost or 0)
             b.proceeds = b.proceeds - (rec.realizedProceeds or 0)
             b.count = (b.count or 1) - 1
+            if b.byItem then
+                local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+                local it = b.byItem[iName]
+                if it then
+                    it.qty = math.max(0, (it.qty or 0) - (rec.totalSoldQty or 0))
+                    it.profit = (it.profit or 0) - (rec.realizedProfit or 0)
+                    if it.qty <= 0 then b.byItem[iName] = nil end
+                end
+            end
             if b.count <= 0 then
                 profile.dailyRealized[dayStart] = nil
             end
@@ -1176,6 +1203,27 @@ function ns.FilterPointsByTimeframe(points, timeframe)
     return filtered
 end
 
+local function ExtractTopSellers(byItemMap, limit)
+    if not byItemMap then return nil end
+    local list = {}
+    for _, it in pairs(byItemMap) do
+        if (it.qty or 0) > 0 then
+            table.insert(list, { name = it.name, qty = it.qty, profit = it.profit or 0 })
+        end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b)
+        local aa, ab = math.abs(a.profit), math.abs(b.profit)
+        if aa ~= ab then return aa > ab end
+        return a.qty > b.qty
+    end)
+    local out = {}
+    for i = 1, math.min(limit or 3, #list) do
+        out[i] = list[i]
+    end
+    return out
+end
+
 --- Builds a cost-weighted Cumulative Realized ROI % curve for the given timeframe.
 --- Uses detailed per-trade points for 24h/7d, and lightweight daily rollup buckets for 1M/1Y/All
 --- so even tens of thousands of historical sales render in <1 ms with <=365 points.
@@ -1228,6 +1276,7 @@ function ns.BuildRealizedROISeries(timeframe)
                     cumCost = cumCost,
                     dayCount = b.count or 1,
                     tradeProfit = b.profit or 0,
+                    topSellers = ExtractTopSellers(b.byItem, 3),
                     isDailyBucket = true,
                 })
             end
@@ -1271,6 +1320,7 @@ function ns.BuildRealizedROISeries(timeframe)
                 profit = 0,
                 cost = 0,
                 count = 0,
+                byItem = {},
                 lastName = rec.name,
                 lastQty = rec.totalSoldQty,
             }
@@ -1283,6 +1333,14 @@ function ns.BuildRealizedROISeries(timeframe)
         b.count = b.count + 1
         b.lastName = rec.name
         b.lastQty = rec.totalSoldQty
+        local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+        local it = b.byItem[iName]
+        if not it then
+            it = { name = iName, qty = 0, profit = 0 }
+            b.byItem[iName] = it
+        end
+        it.qty = it.qty + (rec.totalSoldQty or 0)
+        it.profit = it.profit + (rec.realizedProfit or 0)
     end
     table.sort(bucketList, function(a, b) return a.bucketStart < b.bucketStart end)
 
@@ -1312,6 +1370,7 @@ function ns.BuildRealizedROISeries(timeframe)
             tradeQty = (b.count == 1) and b.lastQty or nil,
             dayCount = b.count,
             tradeProfit = b.profit,
+            topSellers = (b.count > 1) and ExtractTopSellers(b.byItem, 3) or nil,
             isMergedBucket = (b.count > 1),
         })
     end
