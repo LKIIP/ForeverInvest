@@ -1,11 +1,16 @@
 package-as: ForeverInvest
 
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
 move-folders:
   ForeverInvest/ForeverInvest: ForeverInvest
 
 ignore:
   - .github
   - .gitignore
+  - AGENTS.md
   - DOCS.md
   - README.md
   - images
