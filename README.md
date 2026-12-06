@@ -8,6 +8,8 @@ A lightweight **World of Warcraft: Forever** add-on for tracking and graphing yo
 - **AH-Close Buy Prompt:** Items you buy at the Auction House are buffered until you close the AH, then shown in a simple checklist (all unchecked by default) so normal buys don't clutter your portfolio.
 - **Automatic Sales, Lost Fees & Undo:** Looting AH sale mail records partial or full sales with exact 5% AH cuts; expired or canceled return mail adds lost deposits to your cost basis. You can also record manual sales (with a Direct Trade option) and undo any sale from the **Sold** tab.
 - **Item Tooltips:** Hovering a tracked item in your bags or at the Auction House shows your held quantity, average buy price, and break-even price (including the 5% AH cut).
+- **Watchlist Tab:** Track market price graphs for items you haven't bought yet (`+ Watch`) without affecting your Portfolio Wealth or P&L, and convert them to active lots in one click.
+- **Resizable Window:** Drag the bottom-right corner to resize the window—the stock graph scales smoothly in both width and height and remembers your size.
 - **Easy Adding & Sorting:** Add items by **Alt-clicking** them, searching by name, or entering an Item ID. Sort your list by Name, Profit, ROI %, or Total Value.
 - **Cross-Character & Guild Sync:** Shared across all characters on the same realm and faction, with one-click targeted AH scans and optional guild price syncing.
 - **Draggable Minimap Button:** Works on both round and square minimaps (Leatrix Plus, ElvUI, etc.) and can be hidden in the Options cogwheel.

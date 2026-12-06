@@ -7,8 +7,9 @@ local _, ns = ...
 local mainFrame = nil
 local selectedLotKey = nil       -- specific lot key ("lot_1"), or nil
 local selectedGroupItemID = nil  -- itemID when viewing combined averaged graph across multiple lots
+local selectedWatchItemID = nil  -- itemID when viewing a watchlist item
 local expandedGroups = {}        -- [itemID] = true when multi-lot dropdown is expanded
-local sidebarMode = "active"     -- "active" | "sold"
+local sidebarMode = "active"     -- "active" | "watch" | "sold"
 local selectedSoldIndex = nil
 local rowPool = {}
 local ShowRecordSalePopup -- forward declaration
@@ -144,25 +145,16 @@ local function RefreshUI()
         mainFrame.statusBtn.statusDesc = "Enable Auctionator to load market prices and run scans."
     end
 
-    -- 2. Sidebar mode tabs (Active vs Sold History)
+    -- 2. Sidebar 2x2 tabs: Row 1 = [Active] [Watch (N)], Row 2 = [Sold (N)] [Sort v]
     local soldCount = #(profile.soldHistory or {})
+    local watchCount = 0
+    for _ in pairs(profile.watchlist or {}) do watchCount = watchCount + 1 end
+    mainFrame.watchTabBtn:SetText(watchCount > 0 and string.format("Watch (%d)", watchCount) or "Watch")
     mainFrame.soldTabBtn:SetText(string.format("Sold (%d)", soldCount))
-    if sidebarMode == "active" then
-        mainFrame.activeTabBtn:SetAlpha(1.0)
-        mainFrame.soldTabBtn:SetAlpha(0.65)
-        mainFrame.portfolioBtn:Show()
-    else
-        mainFrame.activeTabBtn:SetAlpha(0.65)
-        mainFrame.soldTabBtn:SetAlpha(1.0)
-        mainFrame.portfolioBtn:Hide()
-    end
 
-    -- Highlight Portfolio Overview button if neither a lot nor a multi-lot group is selected
-    if sidebarMode == "active" and selectedLotKey == nil and selectedGroupItemID == nil then
-        mainFrame.portfolioBtn:SetAlpha(1.0)
-    else
-        mainFrame.portfolioBtn:SetAlpha(0.72)
-    end
+    mainFrame.activeTabBtn:SetAlpha(sidebarMode == "active" and 1.0 or 0.65)
+    mainFrame.watchTabBtn:SetAlpha(sidebarMode == "watch" and 1.0 or 0.65)
+    mainFrame.soldTabBtn:SetAlpha(sidebarMode == "sold" and 1.0 or 0.65)
 
     -- Reset stale selections
     if selectedLotKey and not profile.investments[selectedLotKey] then
@@ -170,6 +162,9 @@ local function RefreshUI()
     end
     if selectedGroupItemID and not ns.HasTrackedItem(selectedGroupItemID) then
         selectedGroupItemID = nil
+    end
+    if selectedWatchItemID and not (profile.watchlist and profile.watchlist[selectedWatchItemID]) then
+        selectedWatchItemID = nil
     end
     if selectedSoldIndex and not (profile.soldHistory and profile.soldHistory[selectedSoldIndex]) then
         selectedSoldIndex = nil
@@ -437,6 +432,65 @@ local function RefreshUI()
         end
 
         scrollChild:SetHeight(math.max(1, visualIdx * rowHeight))
+    elseif sidebarMode == "watch" then
+        local watchList = {}
+        for _, w in pairs(profile.watchlist or {}) do
+            table.insert(watchList, w)
+        end
+        local sortBy = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.sortBy) or "name"
+        table.sort(watchList, function(a, b)
+            if sortBy == "value" or sortBy == "profit" then
+                local pa = ns.GetWatchlistPrice(a) or 0
+                local pb = ns.GetWatchlistPrice(b) or 0
+                if pa ~= pb then return pa > pb end
+            end
+            return (a.name or "") < (b.name or "")
+        end)
+
+        for idx, w in ipairs(watchList) do
+            local row = AcquireSidebarRow(idx)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -((idx - 1) * rowHeight))
+            row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -((idx - 1) * rowHeight))
+            row.icon:SetSize(26, 26)
+            row.icon:SetPoint("LEFT", row, "LEFT", 6, 0)
+            row.icon:SetTexture(w.icon or 134400)
+
+            row.nameText:SetText(w.name or ("Item #" .. tostring(w.itemID)))
+            local curPrice = ns.GetWatchlistPrice(w)
+            local scanCount = w.history and #w.history or 0
+            row.subText:SetText(string.format(
+                "|cff6ec6ff%s|r  |cff8b95a5(%d scans)|r",
+                curPrice and ns.FormatMoneyShort(curPrice) or "No scan",
+                scanCount
+            ))
+
+            if selectedWatchItemID == w.itemID then
+                row:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
+                row:SetBackdropColor(0.18, 0.15, 0.09, 0.92)
+            else
+                row:SetBackdropBorderColor(0.24, 0.34, 0.48, 0.85)
+                row:SetBackdropColor(0.08, 0.11, 0.17, 0.92)
+            end
+
+            row:SetScript("OnClick", function()
+                selectedWatchItemID = w.itemID
+                RefreshUI()
+            end)
+            row:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:ClearLines()
+                GameTooltip:AddLine((w.link or w.name or "Watchlist Item") .. " |cff6ec6ff(Watchlist)|r", 1, 1, 1)
+                GameTooltip:AddDoubleLine("Market Price:", curPrice and ns.FormatMoney(curPrice) or "No scan yet", 0.75, 0.8, 0.88, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Recorded Scans:", tostring(scanCount), 0.75, 0.8, 0.88, 0.85, 0.88, 0.92)
+                GameTooltip:AddLine("Does not affect Portfolio Wealth or P&L.", 0.55, 0.62, 0.72)
+                GameTooltip:Show()
+            end)
+            row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            row:Show()
+        end
+
+        scrollChild:SetHeight(math.max(1, #watchList * rowHeight))
     else
         local soldList = profile.soldHistory or {}
         for idx, rec in ipairs(soldList) do
@@ -522,14 +576,54 @@ local function RefreshUI()
     local sortLabels = { name = "Name v", profit = "Profit v", roi = "ROI % v", value = "Value v" }
     if mainFrame.sortBtn then
         mainFrame.sortBtn:SetText(sortLabels[activeSort] or "Name v")
-        if sidebarMode == "active" then
-            mainFrame.sortBtn:Show()
-        else
-            mainFrame.sortBtn:Hide()
-        end
+        mainFrame.sortBtn:SetAlpha(sidebarMode == "sold" and 0.45 or 1.0)
     end
 
-    if sidebarMode == "sold" then
+    mainFrame.watchConvertBtn:Hide()
+    mainFrame.watchRemoveBtn:Hide()
+
+    if sidebarMode == "watch" then
+        mainFrame.editorPanel:Hide()
+        mainFrame.undoSoldBtn:Hide()
+        mainFrame.deleteSoldBtn:Hide()
+        if selectedWatchItemID and profile.watchlist[selectedWatchItemID] then
+            local w = profile.watchlist[selectedWatchItemID]
+            local points = {}
+            for _, snap in ipairs(w.history or {}) do
+                table.insert(points, { t = snap.t, value = snap.price })
+            end
+            points = ns.FilterPointsByTimeframe(points, activeTF)
+            mainFrame.graph:SetData(
+                string.format("%s — Watchlist Market Price", w.name or ("Item #" .. w.itemID)),
+                points,
+                nil,
+                {}
+            )
+            local cur = ns.GetWatchlistPrice(w)
+            mainFrame.portfolioHint:SetText(string.format(
+                "Watchlist: %s  |  Current Scan: %s  |  %d scan point(s)",
+                w.name or ("Item #" .. w.itemID),
+                cur and ns.FormatMoney(cur) or "|cff888888No scan yet|r",
+                #(w.history or {})
+            ))
+            mainFrame.watchConvertBtn:Show()
+            mainFrame.watchRemoveBtn:Show()
+        else
+            local points = {}
+            for _, snap in ipairs(profile.portfolioHistory) do
+                table.insert(points, { t = snap.t, value = snap.value })
+            end
+            points = ns.FilterPointsByTimeframe(points, activeTF)
+            mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
+                refLabel = "Total Cost Basis:",
+                purchaseBase = totalCostBasis - (totalListingFees or 0),
+                listingFee = totalListingFees or 0,
+                includeAHCut = false,
+            })
+            mainFrame.portfolioHint:SetText("Select a Watchlist item on the left to view its scan graph, or add one below with + Watch.")
+        end
+        mainFrame.portfolioHint:Show()
+    elseif sidebarMode == "sold" then
         local points = {}
         for _, snap in ipairs(profile.portfolioHistory) do
             table.insert(points, { t = snap.t, value = snap.value })
@@ -684,15 +778,51 @@ local function BuildMainFrame()
     end
 
     local f = CreateFrame("Frame", "ForeverInvestMainFrame", UIParent, "BackdropTemplate")
-    f:SetSize(790, 510)
+    local savedW = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.windowWidth) or 800
+    local savedH = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.windowHeight) or 515
+    f:SetSize(math.max(740, math.min(1300, savedW)), math.max(460, math.min(860, savedH)))
     f:SetPoint("CENTER")
     f:SetMovable(true)
+    f:SetResizable(true)
+    if f.SetResizeBounds then
+        f:SetResizeBounds(740, 460, 1300, 860)
+    elseif f.SetMinResize then
+        f:SetMinResize(740, 460)
+        if f.SetMaxResize then f:SetMaxResize(1300, 860) end
+    end
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:SetFrameStrata("HIGH")
     StyleWindowFrame(f)
+
+    -- Blizzard bottom-right resize grip
+    local resizeGrip = CreateFrame("Button", nil, f)
+    resizeGrip:SetSize(16, 16)
+    resizeGrip:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -6, 6)
+    if resizeGrip.SetNormalTexture then
+        resizeGrip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+        resizeGrip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+        resizeGrip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    end
+    resizeGrip:SetScript("OnMouseDown", function()
+        f:StartSizing("BOTTOMRIGHT")
+    end)
+    resizeGrip:SetScript("OnMouseUp", function()
+        f:StopMovingOrSizing()
+        if ForeverInvestDB and ForeverInvestDB.settings then
+            ForeverInvestDB.settings.windowWidth = math.floor(f:GetWidth() + 0.5)
+            ForeverInvestDB.settings.windowHeight = math.floor(f:GetHeight() + 0.5)
+        end
+        RefreshUI()
+    end)
+
+    f:SetScript("OnSizeChanged", function(self)
+        if self:IsShown() then
+            RefreshUI()
+        end
+    end)
 
     tinsert(UISpecialFrames, "ForeverInvestMainFrame")
 
@@ -913,33 +1043,36 @@ local function BuildMainFrame()
     sidebar:SetWidth(226)
     StyleInsetFrame(sidebar)
 
-    -- Sidebar Tabs: Active | Sold
+    -- Sidebar 2x2 Grid: Row 1 = [Active] [Watch], Row 2 = [Sold (N)] [Sort v]
     f.activeTabBtn = CreateStyledButton(sidebar, 102, 22, "Active")
     f.activeTabBtn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 8, -8)
+    AttachTooltip(f.activeTabBtn, "Active Portfolio", "Show active investments and jump back to the Total Wealth portfolio graph.")
     f.activeTabBtn:SetScript("OnClick", function()
         sidebarMode = "active"
-        RefreshUI()
-    end)
-
-    f.soldTabBtn = CreateStyledButton(sidebar, 102, 22, "Sold (0)")
-    f.soldTabBtn:SetPoint("LEFT", f.activeTabBtn, "RIGHT", 6, 0)
-    f.soldTabBtn:SetScript("OnClick", function()
-        sidebarMode = "sold"
-        RefreshUI()
-    end)
-
-    f.portfolioBtn = CreateStyledButton(sidebar, 130, 22, "Portfolio")
-    f.portfolioBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
-    f.portfolioBtn:SetScript("OnClick", function()
         selectedLotKey = nil
         selectedGroupItemID = nil
         RefreshUI()
     end)
 
-    -- Sidebar Sort Dropdown (Name | Profit | ROI % | Value)
-    f.sortBtn = CreateStyledButton(sidebar, 74, 22, "Name v")
-    f.sortBtn:SetPoint("LEFT", f.portfolioBtn, "RIGHT", 6, 0)
-    AttachTooltip(f.sortBtn, "Sort Investments", "Sort your active investments by Name, Net Profit, ROI %, or Total Market Value.")
+    f.watchTabBtn = CreateStyledButton(sidebar, 102, 22, "Watch")
+    f.watchTabBtn:SetPoint("LEFT", f.activeTabBtn, "RIGHT", 6, 0)
+    AttachTooltip(f.watchTabBtn, "Watchlist", "Track market scan graphs for items you haven't bought yet (does not affect Portfolio P&L).")
+    f.watchTabBtn:SetScript("OnClick", function()
+        sidebarMode = "watch"
+        RefreshUI()
+    end)
+
+    f.soldTabBtn = CreateStyledButton(sidebar, 102, 22, "Sold (0)")
+    f.soldTabBtn:SetPoint("TOPLEFT", f.activeTabBtn, "BOTTOMLEFT", 0, -6)
+    f.soldTabBtn:SetScript("OnClick", function()
+        sidebarMode = "sold"
+        RefreshUI()
+    end)
+
+    -- Sidebar Sort Dropdown (Row 2 right)
+    f.sortBtn = CreateStyledButton(sidebar, 102, 22, "Name v")
+    f.sortBtn:SetPoint("LEFT", f.soldTabBtn, "RIGHT", 6, 0)
+    AttachTooltip(f.sortBtn, "Sort List", "Sort items by Name, Net Profit, ROI %, or Total Market Value.")
 
     local sortMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
     sortMenu:SetFrameStrata("DIALOG")
@@ -971,6 +1104,7 @@ local function BuildMainFrame()
         end)
     end
     f.sortBtn:SetScript("OnClick", function()
+        if sidebarMode == "sold" then return end
         if f.tfMenu then f.tfMenu:Hide() end
         optionsMenu:Hide()
         syncMenu:Hide()
@@ -979,7 +1113,7 @@ local function BuildMainFrame()
     f.sortMenu = sortMenu
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, sidebar, "UIPanelScrollFrameTemplate")
-    scrollFrame:SetPoint("TOPLEFT", f.portfolioBtn, "BOTTOMLEFT", 0, -6)
+    scrollFrame:SetPoint("TOPLEFT", f.soldTabBtn, "BOTTOMLEFT", 0, -6)
     scrollFrame:SetPoint("BOTTOMRIGHT", sidebar, "BOTTOMRIGHT", -26, 8)
 
     local scrollChild = CreateFrame("Frame", nil, scrollFrame)
@@ -988,11 +1122,18 @@ local function BuildMainFrame()
     scrollFrame:SetScrollChild(scrollChild)
     f.listScrollChild = scrollChild
 
-    -- Right Panel: Graph + Timeframe Dropdown (24h | 7d | 30d | All)
+    -- Right Panel: Bottom Editor anchored at fixed height so Graph scales dynamically on window resize!
+    local editor = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    editor:SetPoint("BOTTOMLEFT", sidebar, "BOTTOMRIGHT", 8, 0)
+    editor:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 54)
+    editor:SetHeight(86)
+    StyleInsetFrame(editor)
+    f.editorPanel = editor
+
+    -- Right Panel: Reactive Stock Graph (stretches in both width & height!)
     f.graph = ns.CreateGraphWidget(f)
     f.graph:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 8, 0)
-    f.graph:SetPoint("TOPRIGHT", summaryBar, "BOTTOMRIGHT", 0, -8)
-    f.graph:SetHeight(292)
+    f.graph:SetPoint("BOTTOMRIGHT", editor, "TOPRIGHT", 0, 8)
 
     f.tfBtn = CreateStyledButton(f.graph, 62, 18, "All v")
     f.tfBtn:SetPoint("TOPRIGHT", f.graph, "TOPRIGHT", -8, -5)
@@ -1034,13 +1175,6 @@ local function BuildMainFrame()
         if tfMenu:IsShown() then tfMenu:Hide() else tfMenu:Show() end
     end)
     f.tfMenu = tfMenu
-
-    -- Right Panel: Selected Item Editor
-    local editor = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    editor:SetPoint("TOPLEFT", f.graph, "BOTTOMLEFT", 0, -8)
-    editor:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 54)
-    StyleInsetFrame(editor)
-    f.editorPanel = editor
 
     f.editTitle = editor:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     f.editTitle:SetPoint("TOPLEFT", editor, "TOPLEFT", 10, -8)
@@ -1138,6 +1272,39 @@ local function BuildMainFrame()
         end
     end)
     f.deleteSoldBtn:Hide()
+
+    f.watchConvertBtn = CreateStyledButton(f, 118, 22, "+ Move to Active")
+    f.watchConvertBtn:SetPoint("TOP", f.portfolioHint, "BOTTOM", -54, -6)
+    f.watchConvertBtn.label:SetTextColor(0.24, 0.90, 0.56)
+    AttachTooltip(f.watchConvertBtn, "Move to Active", "Creates a tracked investment lot at the current scan price and removes it from your Watchlist.")
+    f.watchConvertBtn:SetScript("OnClick", function()
+        if not selectedWatchItemID then return end
+        local profile = ns.GetProfile()
+        local w = profile.watchlist[selectedWatchItemID]
+        if w then
+            local ok, newLotKey = ns.RecordPurchase(w.itemID, 1, ns.GetWatchlistPrice(w), w.link, false)
+            if ok then
+                ns.RemoveWatchlistItem(w.itemID)
+                selectedWatchItemID = nil
+                sidebarMode = "active"
+                selectedLotKey = newLotKey
+                RefreshUI()
+            end
+        end
+    end)
+    f.watchConvertBtn:Hide()
+
+    f.watchRemoveBtn = CreateStyledButton(f, 94, 22, "Remove")
+    f.watchRemoveBtn:SetPoint("LEFT", f.watchConvertBtn, "RIGHT", 8, 0)
+    f.watchRemoveBtn.label:SetTextColor(1.0, 0.45, 0.45)
+    f.watchRemoveBtn:SetScript("OnClick", function()
+        if selectedWatchItemID then
+            ns.RemoveWatchlistItem(selectedWatchItemID)
+            selectedWatchItemID = nil
+            RefreshUI()
+        end
+    end)
+    f.watchRemoveBtn:Hide()
 
     -- Bottom Bar: Quick Add Investment (supports Alt-click item, Item Name search, or Item ID)
     local addBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -1298,9 +1465,41 @@ local function BuildMainFrame()
 
     addItemBox:SetScript("OnEnterPressed", SubmitAddItem)
 
-    local addBtn = CreateStyledButton(addBar, 82, 24, "+ Track")
+    local addBtn = CreateStyledButton(addBar, 74, 22, "+ Track")
     addBtn:SetPoint("LEFT", addPriceBox, "RIGHT", 8, 0)
+    AttachTooltip(addBtn, "Track Investment", "Adds this item as an active investment lot using the entered Qty and Price (or current scan price if blank).")
     addBtn:SetScript("OnClick", SubmitAddItem)
+
+    local watchBtn = CreateStyledButton(addBar, 74, 22, "+ Watch")
+    watchBtn:SetPoint("LEFT", addBtn, "RIGHT", 6, 0)
+    watchBtn.label:SetTextColor(0.55, 0.84, 1.0)
+    AttachTooltip(watchBtn, "Add to Watchlist", "Adds this item to your Watchlist to graph scan prices without setting a buy price or affecting Portfolio P&L.")
+    watchBtn:SetScript("OnClick", function()
+        local raw = addItemBox:GetText()
+        local itemID, itemLink = selectedSuggestID, selectedSuggestLink
+        if not itemID then
+            itemID, itemLink = ns.ResolveItemInput(raw)
+        end
+        if not itemID then
+            print("|cfff05c5c[ForeverInvest]|r Item not found. Alt-click an item, enter an Item ID, or pick a name from the list.")
+            return
+        end
+        local ok, idOrErr = ns.AddWatchlistItem(itemID, itemLink)
+        if ok then
+            suppressSuggest = true
+            addItemBox:SetText("")
+            selectedSuggestID = nil
+            selectedSuggestLink = nil
+            suppressSuggest = false
+            HideSuggestions()
+            addItemBox:ClearFocus()
+            sidebarMode = "watch"
+            selectedWatchItemID = idOrErr
+            RefreshUI()
+        else
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(idOrErr))
+        end
+    end)
 
     -- Allow Alt-clicking items from bags/chat to populate the Add Item box (avoids Shift-click stack split)
     local function PopulateFromAltClick(link)

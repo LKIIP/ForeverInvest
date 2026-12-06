@@ -180,13 +180,16 @@ end
 local function CollectKnownItemIDs()
     local seen = {}
 
-    -- 1. Already tracked investments
+    -- 1. Already tracked investments & watchlist items
     if ForeverInvestDB and ForeverInvestDB.profiles then
         local profile = ns.GetProfile()
         for _, inv in pairs(profile.investments) do
             if inv.itemID then
                 seen[inv.itemID] = true
             end
+        end
+        for itemID in pairs(profile.watchlist) do
+            seen[itemID] = true
         end
     end
 
@@ -411,20 +414,26 @@ function ns.ScanTrackedItems()
     local searchStrings = {}
     local seen = {}
 
-    for _, inv in pairs(profile.investments) do
-        local itemID = inv.itemID
-        local name = inv.name
+    local function CollectScanName(itemID, entry)
+        local name = entry.name
         if (not name or name:match("^Item #")) and itemID then
             local fetched = ns.GetItemInfoSafe(itemID)
             if fetched and not fetched:match("^Item #") then
                 name = fetched
-                inv.name = fetched
+                entry.name = fetched
             end
         end
         if name and not name:match("^Item #") and not seen[name] then
             seen[name] = true
             table.insert(searchStrings, name)
         end
+    end
+
+    for _, inv in pairs(profile.investments) do
+        CollectScanName(inv.itemID, inv)
+    end
+    for itemID, w in pairs(profile.watchlist) do
+        CollectScanName(itemID, w)
     end
 
     if #searchStrings == 0 then
@@ -519,7 +528,8 @@ function ns.GetProfile()
         ForeverInvestDB.profiles[key] = {
             nextLotID = 0,
             investments = {},       -- [lotKey] = { lotKey, itemID, name, link, icon, quantity, purchasePrice, listingFee, pendingDeposits, realizedProfit, sales, ... }
-            soldHistory = {},       -- archived completed trades (quantity reached 0)
+            watchlist = {},         -- [itemID] = { itemID, name, link, icon, addedAt, addedBy, addedByClass, guildPrice, guildPriceTime, history }
+            soldHistory = {},       -- archived completed & partial sales
             portfolioHistory = {},  -- { { t = timestamp, value = totalWealthCopper, cost = totalCostBasisCopper }, ... }
             realizedCash = 0,
             realizedCost = 0,
@@ -529,6 +539,7 @@ function ns.GetProfile()
     local p = ForeverInvestDB.profiles[key]
     p.nextLotID = p.nextLotID or 0
     p.investments = p.investments or {}
+    p.watchlist = p.watchlist or {}
     p.soldHistory = p.soldHistory or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
@@ -1305,14 +1316,83 @@ function ns.RecordPortfolioSnapshot(now)
     end
 end
 
---- Applies a guild-synced price snapshot across ALL open lots of `itemID`.
+--- Adds an item to the Watchlist (price scan tracking only; no buy price/qty, does not affect Portfolio P&L).
+function ns.AddWatchlistItem(itemID, itemLink)
+    itemID = tonumber(itemID)
+    if not itemID then
+        return false, "Invalid item ID."
+    end
+
+    local profile = ns.GetProfile()
+    local name, fetchedLink, _, icon = ns.GetItemInfoSafe(itemID)
+    local resolvedLink = itemLink or fetchedLink
+    local marketPrice = ns.GetAuctionatorPrice(itemID, resolvedLink)
+    local charName, charClass = ns.GetCurrentCharacterInfo()
+    local now = time()
+
+    local existing = profile.watchlist[itemID]
+    if existing then
+        if name and not name:match("^Item #") then existing.name = name end
+        if resolvedLink then existing.link = resolvedLink end
+        if icon then existing.icon = icon end
+        if marketPrice and marketPrice > 0 then
+            AppendHistoryPoint(existing.history, marketPrice, now)
+        end
+    else
+        local entry = {
+            itemID = itemID,
+            name = name,
+            link = resolvedLink,
+            icon = icon,
+            addedAt = now,
+            addedBy = charName,
+            addedByClass = charClass,
+            history = {},
+        }
+        if marketPrice and marketPrice > 0 then
+            AppendHistoryPoint(entry.history, marketPrice, now)
+        end
+        profile.watchlist[itemID] = entry
+    end
+
+    ns.NotifyDataChanged()
+    return true, itemID
+end
+
+function ns.RemoveWatchlistItem(itemID)
+    itemID = tonumber(itemID)
+    local profile = ns.GetProfile()
+    if itemID and profile.watchlist[itemID] then
+        profile.watchlist[itemID] = nil
+        ns.NotifyDataChanged()
+        return true
+    end
+    return false
+end
+
+function ns.GetWatchlistPrice(w)
+    if not w then return nil end
+    local localScanTime = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    local currentUnit = ns.GetAuctionatorPrice(w.itemID, w.link)
+    if w.guildPrice and w.guildPrice > 0 and (w.guildPriceTime or 0) > localScanTime then
+        currentUnit = w.guildPrice
+    end
+    if not currentUnit and w.history and #w.history > 0 then
+        currentUnit = w.history[#w.history].price
+    end
+    return currentUnit
+end
+
+--- Applies a guild-synced price snapshot across ALL open lots AND watchlist entries of `itemID`.
 function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
     if not priceCopper or priceCopper <= 0 then
         return false
     end
 
+    local profile = ns.GetProfile()
     local lots = ns.GetLotsByItemID(itemID)
-    if #lots == 0 then
+    local watch = profile.watchlist[itemID]
+    if #lots == 0 and not watch then
         return false
     end
 
@@ -1327,33 +1407,42 @@ function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
             updatedAny = true
         end
     end
+    if watch then
+        local lastPoint = watch.history and watch.history[#watch.history]
+        if not lastPoint or scanTime >= lastPoint.t then
+            watch.guildPrice = math.floor(priceCopper + 0.5)
+            watch.guildPriceTime = scanTime
+            AppendHistoryPoint(watch.history, watch.guildPrice, scanTime)
+            updatedAny = true
+        end
+    end
     return updatedAny
 end
 
---- Refreshes all tracked lots from Auctionator's latest scan data.
+--- Refreshes all tracked lots and watchlist items from Auctionator's latest scan data.
 function ns.RefreshAllPrices()
     local profile = ns.GetProfile()
     local now = time()
     local updated = 0
 
-    for _, inv in pairs(profile.investments) do
-        local itemID = inv.itemID
+    local function RefreshEntry(itemID, entry)
         local name, link, _, icon = ns.GetItemInfoSafe(itemID)
-        if name and not name:match("^Item #") then
-            inv.name = name
-        end
-        if link then
-            inv.link = link
-        end
-        if icon then
-            inv.icon = icon
-        end
+        if name and not name:match("^Item #") then entry.name = name end
+        if link then entry.link = link end
+        if icon then entry.icon = icon end
 
-        local price = ns.GetAuctionatorPrice(itemID, inv.link)
+        local price = ns.GetAuctionatorPrice(itemID, entry.link)
         if price and price > 0 then
-            AppendHistoryPoint(inv.history, price, now)
+            AppendHistoryPoint(entry.history, price, now)
             updated = updated + 1
         end
+    end
+
+    for _, inv in pairs(profile.investments) do
+        RefreshEntry(inv.itemID, inv)
+    end
+    for itemID, w in pairs(profile.watchlist) do
+        RefreshEntry(itemID, w)
     end
 
     ns.RecordPortfolioSnapshot(now)
@@ -1420,19 +1509,20 @@ initFrame:SetScript("OnEvent", function(self, event, arg1)
         end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1
-        local lots = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetLotsByItemID(itemID)
-        if lots and #lots > 0 then
+        local profile = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetProfile()
+        local lots = profile and ns.GetLotsByItemID(itemID) or {}
+        local watch = profile and profile.watchlist[itemID]
+        if #lots > 0 or watch then
             local name, link, _, icon = ns.GetItemInfoSafe(itemID)
             for _, inv in ipairs(lots) do
-                if name and not name:match("^Item #") then
-                    inv.name = name
-                end
-                if link then
-                    inv.link = link
-                end
-                if icon then
-                    inv.icon = icon
-                end
+                if name and not name:match("^Item #") then inv.name = name end
+                if link then inv.link = link end
+                if icon then inv.icon = icon end
+            end
+            if watch then
+                if name and not name:match("^Item #") then watch.name = name end
+                if link then watch.link = link end
+                if icon then watch.icon = icon end
             end
             ns.NotifyDataChanged()
         end
