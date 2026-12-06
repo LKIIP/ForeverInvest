@@ -1096,7 +1096,7 @@ function ns.GetTooltipSummary(itemID)
     }
 end
 
---- Filters graph history points by timeframe ("24h", "7d", "30d", "all").
+--- Filters graph history points by timeframe ("24h", "7d", "30d", "1y", "all").
 function ns.FilterPointsByTimeframe(points, timeframe)
     if not points or #points <= 1 or not timeframe or timeframe == "all" then
         return points
@@ -1108,6 +1108,8 @@ function ns.FilterPointsByTimeframe(points, timeframe)
         seconds = 7 * 86400
     elseif timeframe == "30d" then
         seconds = 30 * 86400
+    elseif timeframe == "1y" then
+        seconds = 365 * 86400
     end
     if not seconds then
         return points
@@ -1130,6 +1132,72 @@ function ns.FilterPointsByTimeframe(points, timeframe)
         table.insert(filtered, 1, lastBefore)
     end
     return filtered
+end
+
+--- Builds a cost-weighted Cumulative Realized ROI % curve across soldHistory for the given timeframe.
+function ns.BuildRealizedROISeries(timeframe)
+    local profile = ns.GetProfile()
+    local sold = profile.soldHistory or {}
+    if #sold == 0 then
+        return {}
+    end
+
+    local seconds = nil
+    if timeframe == "24h" then
+        seconds = 86400
+    elseif timeframe == "7d" then
+        seconds = 7 * 86400
+    elseif timeframe == "30d" then
+        seconds = 30 * 86400
+    elseif timeframe == "1y" then
+        seconds = 365 * 86400
+    end
+    local cutoff = seconds and (time() - seconds) or 0
+
+    local inWindow = {}
+    for _, rec in ipairs(sold) do
+        local ts = rec.closedAt or 0
+        if ts >= cutoff then
+            table.insert(inWindow, rec)
+        end
+    end
+    if #inWindow == 0 then
+        return {}
+    end
+
+    table.sort(inWindow, function(a, b)
+        return (a.closedAt or 0) < (b.closedAt or 0)
+    end)
+
+    local points = {}
+    local firstTs = inWindow[1].closedAt or time()
+    local anchorTs = (seconds and cutoff < firstTs) and cutoff or (firstTs - 60)
+    table.insert(points, {
+        t = anchorTs,
+        value = 0,
+        cumProfit = 0,
+        cumCost = 0,
+        isBaseline = true,
+    })
+
+    local cumProfit = 0
+    local cumCost = 0
+    for _, rec in ipairs(inWindow) do
+        cumProfit = cumProfit + (rec.realizedProfit or 0)
+        cumCost = cumCost + (rec.realizedCost or 0)
+        local roiPct = cumCost > 0 and ((cumProfit / cumCost) * 100) or 0
+        table.insert(points, {
+            t = rec.closedAt or time(),
+            value = roiPct,
+            cumProfit = cumProfit,
+            cumCost = cumCost,
+            tradeName = rec.name,
+            tradeQty = rec.totalSoldQty,
+            tradeProfit = rec.realizedProfit,
+        })
+    end
+
+    return points
 end
 
 function ns.IsAHCutEnabled()

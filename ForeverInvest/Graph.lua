@@ -178,6 +178,29 @@ function ns.CreateGraphWidget(parent)
 
                 GameTooltip:SetOwner(self, "ANCHOR_TOP")
                 GameTooltip:ClearLines()
+                if d.mode == "percent" then
+                    if d.isBaseline then
+                        GameTooltip:AddLine("Window Start: " .. date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
+                        GameTooltip:AddDoubleLine("Cumulative ROI:", "0.0%", 0.75, 0.8, 0.88, 1, 1, 1)
+                    else
+                        local header = d.tradeName
+                            and string.format("%s x%d  (%s)", d.tradeName, d.tradeQty or 1, date("%m/%d %H:%M", d.t))
+                            or ("Sale: " .. date("%Y-%m-%d %H:%M", d.t))
+                        GameTooltip:AddLine(header, 1, 1, 1)
+                        local c = d.value >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                        GameTooltip:AddDoubleLine("Cumulative ROI:", string.format("%+.1f%%", d.value), 0.75, 0.8, 0.88, c[1], c[2], c[3])
+                        if d.cumProfit ~= nil then
+                            local pc = d.cumProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                            GameTooltip:AddDoubleLine("Cumulative Profit:", ns.FormatMoney(d.cumProfit, true), 0.75, 0.8, 0.88, pc[1], pc[2], pc[3])
+                        end
+                        if d.tradeProfit ~= nil then
+                            local tc = d.tradeProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                            GameTooltip:AddDoubleLine("This Trade:", ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
+                        end
+                    end
+                    GameTooltip:Show()
+                    return
+                end
                 GameTooltip:AddLine("Scan: " .. date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
                 GameTooltip:AddDoubleLine("Market:", ns.FormatMoney(d.value), 0.75, 0.8, 0.88, 1, 1, 1)
                 if d.refPrice and d.refPrice > 0 then
@@ -255,29 +278,32 @@ function ns.CreateGraphWidget(parent)
         local plotW = plotRight - plotLeft
         local plotH = plotTop - plotBottom
 
-        -- Determine Y bounds (include refPrice so break-even baseline is always visible)
+        local isPctMode = (meta.mode == "percent")
+        local hasRef = refPrice ~= nil and (refPrice > 0 or meta.allowZeroRef)
+
+        -- Determine Y bounds (include refPrice so break-even / 0% baseline is always visible)
         local minY = math.huge
         local maxY = -math.huge
         for _, p in ipairs(points) do
             if p.value < minY then minY = p.value end
             if p.value > maxY then maxY = p.value end
         end
-        if refPrice and refPrice > 0 then
+        if hasRef then
             if refPrice < minY then minY = refPrice end
             if refPrice > maxY then maxY = refPrice end
         end
 
         if minY == maxY then
-            local pad = math.max(100, math.floor(maxY * 0.15))
-            minY = math.max(0, minY - pad)
+            local pad = isPctMode and 5 or math.max(100, math.floor(maxY * 0.15))
+            minY = isPctMode and (minY - pad) or math.max(0, minY - pad)
             maxY = maxY + pad
         else
             local range = maxY - minY
-            minY = math.max(0, minY - range * 0.12)
+            minY = isPctMode and (minY - range * 0.12) or math.max(0, minY - range * 0.12)
             maxY = maxY + range * 0.12
         end
 
-        local ySpan = math.max(1, maxY - minY)
+        local ySpan = math.max(0.001, maxY - minY)
 
         -- Horizontal grid + Y labels
         for i = 1, 5 do
@@ -293,12 +319,12 @@ function ns.CreateGraphWidget(parent)
             local yl = self.yLabels[i]
             yl:ClearAllPoints()
             yl:SetPoint("RIGHT", self, "BOTTOMLEFT", plotLeft - 6, yOff)
-            yl:SetText(ns.FormatMoneyShort(val))
+            yl:SetText(isPctMode and string.format("%+.1f%%", val) or ns.FormatMoneyShort(val))
             yl:Show()
         end
 
-        -- Dashed break-even reference line
-        if refPrice and refPrice > 0 then
+        -- Dashed break-even / 0% reference line
+        if hasRef then
             local refFrac = (refPrice - minY) / ySpan
             local refY = plotBottom + refFrac * plotH
             local segCount = #self.refLineSegments
@@ -313,7 +339,7 @@ function ns.CreateGraphWidget(parent)
             end
         end
 
-        -- Compute screen coordinates for each scan point
+        -- Compute screen coordinates for each point
         local coords = {}
         local n = #points
         local tMin = points[1].t
@@ -335,13 +361,14 @@ function ns.CreateGraphWidget(parent)
                 y = plotBottom + yFrac * plotH,
                 t = p.t,
                 value = p.value,
+                raw = p,
             }
         end
 
-        -- Stock line color: emerald green if latest >= break-even, crimson red if below, teal if neutral
+        -- Stock line color: emerald green if latest >= refPrice, crimson red if below, teal if neutral
         local latestVal = points[n].value
         local r, g, b = 0.31, 0.82, 0.77
-        if refPrice and refPrice > 0 then
+        if hasRef then
             if latestVal >= refPrice then
                 r, g, b = 0.22, 0.86, 0.52
             else
@@ -407,8 +434,15 @@ function ns.CreateGraphWidget(parent)
                     dot.tex:SetSize(4, 4)
                 end
                 dot.pointData = {
+                    mode = meta.mode,
                     t = coords[i].t,
                     value = coords[i].value,
+                    isBaseline = coords[i].raw and coords[i].raw.isBaseline,
+                    cumProfit = coords[i].raw and coords[i].raw.cumProfit,
+                    cumCost = coords[i].raw and coords[i].raw.cumCost,
+                    tradeName = coords[i].raw and coords[i].raw.tradeName,
+                    tradeQty = coords[i].raw and coords[i].raw.tradeQty,
+                    tradeProfit = coords[i].raw and coords[i].raw.tradeProfit,
                     sx = coords[i].x,
                     sy = coords[i].y,
                     plotLeft = plotLeft,
@@ -425,12 +459,12 @@ function ns.CreateGraphWidget(parent)
             end
         end
 
-        -- Pin latest price badge on the right axis (classic stock chart callout)
+        -- Pin latest price / ROI badge on the right axis (classic stock chart callout)
         self.latestTag:ClearAllPoints()
         self.latestTag:SetPoint("LEFT", self, "BOTTOMLEFT", plotRight + 3, coords[n].y)
         self.latestTag:SetBackdropColor(r * 0.35, g * 0.35, b * 0.35, 0.95)
         self.latestTag:SetBackdropBorderColor(r, g, b, 0.95)
-        self.latestTag.text:SetText(ns.FormatMoneyShort(latestVal))
+        self.latestTag.text:SetText(isPctMode and string.format("%+.1f%%", latestVal) or ns.FormatMoneyShort(latestVal))
         self.latestTag:Show()
 
         -- Vertical grid lines + X-axis date labels

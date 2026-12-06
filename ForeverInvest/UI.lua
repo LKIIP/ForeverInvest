@@ -568,7 +568,7 @@ local function RefreshUI()
 
     -- 3. Graph & Editor panel
     local activeTF = (ForeverInvestDB and ForeverInvestDB.settings and ForeverInvestDB.settings.timeframe) or "all"
-    local tfLabels = { ["24h"] = "24h v", ["7d"] = "7d v", ["30d"] = "30d v", ["all"] = "All v" }
+    local tfLabels = { ["24h"] = "24h v", ["7d"] = "7d v", ["30d"] = "1M v", ["1y"] = "1Y v", ["all"] = "All v" }
     if mainFrame.tfBtn then
         mainFrame.tfBtn:SetText(tfLabels[activeTF] or "All v")
     end
@@ -624,17 +624,14 @@ local function RefreshUI()
         end
         mainFrame.portfolioHint:Show()
     elseif sidebarMode == "sold" then
-        local points = {}
-        for _, snap in ipairs(profile.portfolioHistory) do
-            table.insert(points, { t = snap.t, value = snap.value })
-        end
-        points = ns.FilterPointsByTimeframe(points, activeTF)
-        mainFrame.graph:SetData("Total Wealth (Open + Realized Cash) vs. Cost Basis", points, totalCostBasis, {
-            refLabel = "Total Cost Basis:",
-            purchaseBase = totalCostBasis - (totalListingFees or 0),
-            listingFee = totalListingFees or 0,
-            includeAHCut = false,
-        })
+        local roiPoints = ns.BuildRealizedROISeries(activeTF)
+        local windowNames = { ["24h"] = "24h", ["7d"] = "7d", ["30d"] = "1M", ["1y"] = "1Y", ["all"] = "All Time" }
+        mainFrame.graph:SetData(
+            string.format("Cumulative Realized ROI %% (%s) vs. 0%%", windowNames[activeTF] or "All Time"),
+            roiPoints,
+            0,
+            { mode = "percent", allowZeroRef = true }
+        )
         mainFrame.editorPanel:Hide()
         if selectedSoldIndex and profile.soldHistory[selectedSoldIndex] then
             local rec = profile.soldHistory[selectedSoldIndex]
@@ -1141,7 +1138,7 @@ local function BuildMainFrame()
 
     local tfMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
     tfMenu:SetFrameStrata("DIALOG")
-    tfMenu:SetSize(108, 126)
+    tfMenu:SetSize(108, 152)
     tfMenu:SetPoint("TOPRIGHT", f.tfBtn, "BOTTOMRIGHT", 0, -4)
     StyleMenuPopover(tfMenu)
     tfMenu:Hide()
@@ -1149,7 +1146,8 @@ local function BuildMainFrame()
     local tfChoices = {
         { key = "24h", label = "Last 24h" },
         { key = "7d",  label = "Last 7 Days" },
-        { key = "30d", label = "Last 30 Days" },
+        { key = "30d", label = "Last 1 Month" },
+        { key = "1y",  label = "Last 1 Year" },
         { key = "all", label = "All Time" },
     }
     for i, opt in ipairs(tfChoices) do
