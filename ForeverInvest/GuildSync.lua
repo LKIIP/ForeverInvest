@@ -216,6 +216,12 @@ function ns.RequestGuildSync()
             table.insert(itemIDs, tostring(id))
         end
     end
+    for itemID in pairs(profile.watchlist) do
+        if itemID and not seenIDs[itemID] then
+            seenIDs[itemID] = true
+            table.insert(itemIDs, tostring(itemID))
+        end
+    end
     if #itemIDs == 0 then
         return false, "No tracked investments to sync."
     end

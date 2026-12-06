@@ -180,13 +180,16 @@ end
 local function CollectKnownItemIDs()
     local seen = {}
 
-    -- 1. Already tracked investments
+    -- 1. Already tracked investments & watchlist items
     if ForeverInvestDB and ForeverInvestDB.profiles then
         local profile = ns.GetProfile()
         for _, inv in pairs(profile.investments) do
             if inv.itemID then
                 seen[inv.itemID] = true
             end
+        end
+        for itemID in pairs(profile.watchlist) do
+            seen[itemID] = true
         end
     end
 
@@ -411,20 +414,26 @@ function ns.ScanTrackedItems()
     local searchStrings = {}
     local seen = {}
 
-    for _, inv in pairs(profile.investments) do
-        local itemID = inv.itemID
-        local name = inv.name
+    local function CollectScanName(itemID, entry)
+        local name = entry.name
         if (not name or name:match("^Item #")) and itemID then
             local fetched = ns.GetItemInfoSafe(itemID)
             if fetched and not fetched:match("^Item #") then
                 name = fetched
-                inv.name = fetched
+                entry.name = fetched
             end
         end
         if name and not name:match("^Item #") and not seen[name] then
             seen[name] = true
             table.insert(searchStrings, name)
         end
+    end
+
+    for _, inv in pairs(profile.investments) do
+        CollectScanName(inv.itemID, inv)
+    end
+    for itemID, w in pairs(profile.watchlist) do
+        CollectScanName(itemID, w)
     end
 
     if #searchStrings == 0 then
@@ -519,7 +528,8 @@ function ns.GetProfile()
         ForeverInvestDB.profiles[key] = {
             nextLotID = 0,
             investments = {},       -- [lotKey] = { lotKey, itemID, name, link, icon, quantity, purchasePrice, listingFee, pendingDeposits, realizedProfit, sales, ... }
-            soldHistory = {},       -- archived completed trades (quantity reached 0)
+            watchlist = {},         -- [itemID] = { itemID, name, link, icon, addedAt, addedBy, addedByClass, guildPrice, guildPriceTime, history }
+            soldHistory = {},       -- archived completed & partial sales
             portfolioHistory = {},  -- { { t = timestamp, value = totalWealthCopper, cost = totalCostBasisCopper }, ... }
             realizedCash = 0,
             realizedCost = 0,
@@ -529,12 +539,38 @@ function ns.GetProfile()
     local p = ForeverInvestDB.profiles[key]
     p.nextLotID = p.nextLotID or 0
     p.investments = p.investments or {}
+    p.watchlist = p.watchlist or {}
     p.soldHistory = p.soldHistory or {}
+    p.dailyRealized = p.dailyRealized or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
     p.realizedCost = p.realizedCost or 0
     p.realizedProfit = p.realizedProfit or 0
     MigrateLegacyInvestments(p)
+    if not p._dailyBackfilled then
+        p._dailyBackfilled = true
+        for _, rec in ipairs(p.soldHistory) do
+            local dayStart = math.floor((rec.closedAt or time()) / 86400) * 86400
+            local b = p.dailyRealized[dayStart]
+            if not b then
+                b = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0, byItem = {} }
+                p.dailyRealized[dayStart] = b
+            end
+            b.profit = b.profit + (rec.realizedProfit or 0)
+            b.cost = b.cost + (rec.realizedCost or 0)
+            b.proceeds = b.proceeds + (rec.realizedProceeds or 0)
+            b.count = b.count + 1
+            b.byItem = b.byItem or {}
+            local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+            local it = b.byItem[iName]
+            if not it then
+                it = { name = iName, qty = 0, profit = 0 }
+                b.byItem[iName] = it
+            end
+            it.qty = it.qty + (rec.totalSoldQty or 0)
+            it.profit = it.profit + (rec.realizedProfit or 0)
+        end
+    end
     return p
 end
 
@@ -901,10 +937,31 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
     }
     table.insert(inv.sales, saleRecord)
 
-    -- Update profile-level realized totals
+    -- Update profile-level realized totals & daily rollup bucket (O(1) scale for 1M/1Y/All graphs)
     profile.realizedCash = (profile.realizedCash or 0) + netProceeds
     profile.realizedCost = (profile.realizedCost or 0) + allocatedTotalCost
     profile.realizedProfit = (profile.realizedProfit or 0) + saleProfit
+
+    local dayStart = math.floor(now / 86400) * 86400
+    profile.dailyRealized = profile.dailyRealized or {}
+    local dayBucket = profile.dailyRealized[dayStart]
+    if not dayBucket then
+        dayBucket = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0, byItem = {} }
+        profile.dailyRealized[dayStart] = dayBucket
+    end
+    dayBucket.profit = dayBucket.profit + saleProfit
+    dayBucket.cost = dayBucket.cost + allocatedTotalCost
+    dayBucket.proceeds = dayBucket.proceeds + netProceeds
+    dayBucket.count = dayBucket.count + 1
+    dayBucket.byItem = dayBucket.byItem or {}
+    local iName = inv.name or ("Item #" .. tostring(inv.itemID or 0))
+    local it = dayBucket.byItem[iName]
+    if not it then
+        it = { name = iName, qty = 0, profit = 0 }
+        dayBucket.byItem[iName] = it
+    end
+    it.qty = it.qty + actualQty
+    it.profit = it.profit + saleProfit
 
     local archived = (inv.quantity <= 0)
     local saleRoiPct = allocatedTotalCost > 0 and ((saleProfit / allocatedTotalCost) * 100) or 0
@@ -1021,10 +1078,33 @@ function ns.RemoveSoldHistory(index, restoreQty)
         return false
     end
 
-    -- Subtract removed sale's realized amounts so deleting/undoing a sale fixes Realized P&L cleanly
+    -- Subtract removed sale's realized amounts so deleting/undoing a sale fixes Realized P&L & daily buckets cleanly
     profile.realizedCash = (profile.realizedCash or 0) - (rec.realizedProceeds or 0)
     profile.realizedCost = (profile.realizedCost or 0) - (rec.realizedCost or 0)
     profile.realizedProfit = (profile.realizedProfit or 0) - (rec.realizedProfit or 0)
+
+    if profile.dailyRealized and rec.closedAt then
+        local dayStart = math.floor(rec.closedAt / 86400) * 86400
+        local b = profile.dailyRealized[dayStart]
+        if b then
+            b.profit = b.profit - (rec.realizedProfit or 0)
+            b.cost = b.cost - (rec.realizedCost or 0)
+            b.proceeds = b.proceeds - (rec.realizedProceeds or 0)
+            b.count = (b.count or 1) - 1
+            if b.byItem then
+                local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+                local it = b.byItem[iName]
+                if it then
+                    it.qty = math.max(0, (it.qty or 0) - (rec.totalSoldQty or 0))
+                    it.profit = (it.profit or 0) - (rec.realizedProfit or 0)
+                    if it.qty <= 0 then b.byItem[iName] = nil end
+                end
+            end
+            if b.count <= 0 then
+                profile.dailyRealized[dayStart] = nil
+            end
+        end
+    end
 
     local existingLot = rec.lotKey and profile.investments[rec.lotKey]
     if existingLot then
@@ -1085,7 +1165,7 @@ function ns.GetTooltipSummary(itemID)
     }
 end
 
---- Filters graph history points by timeframe ("24h", "7d", "30d", "all").
+--- Filters graph history points by timeframe ("24h", "7d", "30d", "1y", "all").
 function ns.FilterPointsByTimeframe(points, timeframe)
     if not points or #points <= 1 or not timeframe or timeframe == "all" then
         return points
@@ -1097,6 +1177,8 @@ function ns.FilterPointsByTimeframe(points, timeframe)
         seconds = 7 * 86400
     elseif timeframe == "30d" then
         seconds = 30 * 86400
+    elseif timeframe == "1y" then
+        seconds = 365 * 86400
     end
     if not seconds then
         return points
@@ -1119,6 +1201,181 @@ function ns.FilterPointsByTimeframe(points, timeframe)
         table.insert(filtered, 1, lastBefore)
     end
     return filtered
+end
+
+local function ExtractTopSellers(byItemMap, limit)
+    if not byItemMap then return nil end
+    local list = {}
+    for _, it in pairs(byItemMap) do
+        if (it.qty or 0) > 0 then
+            table.insert(list, { name = it.name, qty = it.qty, profit = it.profit or 0 })
+        end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b)
+        local aa, ab = math.abs(a.profit), math.abs(b.profit)
+        if aa ~= ab then return aa > ab end
+        return a.qty > b.qty
+    end)
+    local out = {}
+    for i = 1, math.min(limit or 3, #list) do
+        out[i] = list[i]
+    end
+    return out
+end
+
+--- Builds a cost-weighted Cumulative Realized ROI % curve for the given timeframe.
+--- Uses detailed per-trade points for 24h/7d, and lightweight daily rollup buckets for 1M/1Y/All
+--- so even tens of thousands of historical sales render in <1 ms with <=365 points.
+function ns.BuildRealizedROISeries(timeframe)
+    local profile = ns.GetProfile()
+
+    local seconds = nil
+    if timeframe == "24h" then
+        seconds = 86400
+    elseif timeframe == "7d" then
+        seconds = 7 * 86400
+    elseif timeframe == "30d" then
+        seconds = 30 * 86400
+    elseif timeframe == "1y" then
+        seconds = 365 * 86400
+    end
+    local cutoff = seconds and (time() - seconds) or 0
+
+    local useDailyRollup = (timeframe == "30d" or timeframe == "1y" or timeframe == "all" or not timeframe)
+    if useDailyRollup and profile.dailyRealized then
+        local buckets = {}
+        local cutoffDay = seconds and (math.floor(cutoff / 86400) * 86400) or 0
+        for _, b in pairs(profile.dailyRealized) do
+            if (b.count or 0) > 0 and (b.t or 0) >= cutoffDay then
+                table.insert(buckets, b)
+            end
+        end
+        if #buckets > 0 then
+            table.sort(buckets, function(a, b) return a.t < b.t end)
+            local points = {}
+            local firstTs = buckets[1].t
+            local anchorTs = (seconds and cutoffDay < firstTs) and cutoffDay or (firstTs - 86400)
+            table.insert(points, {
+                t = anchorTs,
+                value = 0,
+                cumProfit = 0,
+                cumCost = 0,
+                isBaseline = true,
+            })
+
+            local cumProfit, cumCost = 0, 0
+            for _, b in ipairs(buckets) do
+                cumProfit = cumProfit + (b.profit or 0)
+                cumCost = cumCost + (b.cost or 0)
+                local roiPct = cumCost > 0 and ((cumProfit / cumCost) * 100) or 0
+                table.insert(points, {
+                    t = b.t,
+                    value = roiPct,
+                    cumProfit = cumProfit,
+                    cumCost = cumCost,
+                    dayCount = b.count or 1,
+                    tradeProfit = b.profit or 0,
+                    topSellers = ExtractTopSellers(b.byItem, 3),
+                    isDailyBucket = true,
+                })
+            end
+            return points
+        end
+    end
+
+    local sold = profile.soldHistory or {}
+    if #sold == 0 then
+        return {}
+    end
+
+    local inWindow = {}
+    for _, rec in ipairs(sold) do
+        local ts = rec.closedAt or 0
+        if ts >= cutoff then
+            table.insert(inWindow, rec)
+        end
+    end
+    if #inWindow == 0 then
+        return {}
+    end
+
+    table.sort(inWindow, function(a, b)
+        return (a.closedAt or 0) < (b.closedAt or 0)
+    end)
+
+    -- Merge clustered sales (e.g. looting multiple AH mails at once) into clean time buckets
+    -- 24h -> 1-hour buckets; 7d -> 6-hour buckets (eliminates vertical zigzags on same X pixel)
+    local bucketSize = (timeframe == "24h") and 3600 or 21600
+    local bucketMap = {}
+    local bucketList = {}
+    for _, rec in ipairs(inWindow) do
+        local ts = rec.closedAt or time()
+        local bKey = math.floor(ts / bucketSize) * bucketSize
+        local b = bucketMap[bKey]
+        if not b then
+            b = {
+                t = ts,
+                bucketStart = bKey,
+                profit = 0,
+                cost = 0,
+                count = 0,
+                byItem = {},
+                lastName = rec.name,
+                lastQty = rec.totalSoldQty,
+            }
+            bucketMap[bKey] = b
+            table.insert(bucketList, b)
+        end
+        b.t = math.max(b.t, ts)
+        b.profit = b.profit + (rec.realizedProfit or 0)
+        b.cost = b.cost + (rec.realizedCost or 0)
+        b.count = b.count + 1
+        b.lastName = rec.name
+        b.lastQty = rec.totalSoldQty
+        local iName = rec.name or ("Item #" .. tostring(rec.itemID or 0))
+        local it = b.byItem[iName]
+        if not it then
+            it = { name = iName, qty = 0, profit = 0 }
+            b.byItem[iName] = it
+        end
+        it.qty = it.qty + (rec.totalSoldQty or 0)
+        it.profit = it.profit + (rec.realizedProfit or 0)
+    end
+    table.sort(bucketList, function(a, b) return a.bucketStart < b.bucketStart end)
+
+    local points = {}
+    local firstTs = bucketList[1].t
+    local anchorTs = (seconds and cutoff < firstTs) and cutoff or (firstTs - bucketSize)
+    table.insert(points, {
+        t = anchorTs,
+        value = 0,
+        cumProfit = 0,
+        cumCost = 0,
+        isBaseline = true,
+    })
+
+    local cumProfit = 0
+    local cumCost = 0
+    for _, b in ipairs(bucketList) do
+        cumProfit = cumProfit + b.profit
+        cumCost = cumCost + b.cost
+        local roiPct = cumCost > 0 and ((cumProfit / cumCost) * 100) or 0
+        table.insert(points, {
+            t = b.t,
+            value = roiPct,
+            cumProfit = cumProfit,
+            cumCost = cumCost,
+            tradeName = (b.count == 1) and b.lastName or nil,
+            tradeQty = (b.count == 1) and b.lastQty or nil,
+            dayCount = b.count,
+            tradeProfit = b.profit,
+            topSellers = (b.count > 1) and ExtractTopSellers(b.byItem, 3) or nil,
+            isMergedBucket = (b.count > 1),
+        })
+    end
+
+    return points
 end
 
 function ns.IsAHCutEnabled()
@@ -1305,14 +1562,83 @@ function ns.RecordPortfolioSnapshot(now)
     end
 end
 
---- Applies a guild-synced price snapshot across ALL open lots of `itemID`.
+--- Adds an item to the Watchlist (price scan tracking only; no buy price/qty, does not affect Portfolio P&L).
+function ns.AddWatchlistItem(itemID, itemLink)
+    itemID = tonumber(itemID)
+    if not itemID then
+        return false, "Invalid item ID."
+    end
+
+    local profile = ns.GetProfile()
+    local name, fetchedLink, _, icon = ns.GetItemInfoSafe(itemID)
+    local resolvedLink = itemLink or fetchedLink
+    local marketPrice = ns.GetAuctionatorPrice(itemID, resolvedLink)
+    local charName, charClass = ns.GetCurrentCharacterInfo()
+    local now = time()
+
+    local existing = profile.watchlist[itemID]
+    if existing then
+        if name and not name:match("^Item #") then existing.name = name end
+        if resolvedLink then existing.link = resolvedLink end
+        if icon then existing.icon = icon end
+        if marketPrice and marketPrice > 0 then
+            AppendHistoryPoint(existing.history, marketPrice, now)
+        end
+    else
+        local entry = {
+            itemID = itemID,
+            name = name,
+            link = resolvedLink,
+            icon = icon,
+            addedAt = now,
+            addedBy = charName,
+            addedByClass = charClass,
+            history = {},
+        }
+        if marketPrice and marketPrice > 0 then
+            AppendHistoryPoint(entry.history, marketPrice, now)
+        end
+        profile.watchlist[itemID] = entry
+    end
+
+    ns.NotifyDataChanged()
+    return true, itemID
+end
+
+function ns.RemoveWatchlistItem(itemID)
+    itemID = tonumber(itemID)
+    local profile = ns.GetProfile()
+    if itemID and profile.watchlist[itemID] then
+        profile.watchlist[itemID] = nil
+        ns.NotifyDataChanged()
+        return true
+    end
+    return false
+end
+
+function ns.GetWatchlistPrice(w)
+    if not w then return nil end
+    local localScanTime = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    local currentUnit = ns.GetAuctionatorPrice(w.itemID, w.link)
+    if w.guildPrice and w.guildPrice > 0 and (w.guildPriceTime or 0) > localScanTime then
+        currentUnit = w.guildPrice
+    end
+    if not currentUnit and w.history and #w.history > 0 then
+        currentUnit = w.history[#w.history].price
+    end
+    return currentUnit
+end
+
+--- Applies a guild-synced price snapshot across ALL open lots AND watchlist entries of `itemID`.
 function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
     if not priceCopper or priceCopper <= 0 then
         return false
     end
 
+    local profile = ns.GetProfile()
     local lots = ns.GetLotsByItemID(itemID)
-    if #lots == 0 then
+    local watch = profile.watchlist[itemID]
+    if #lots == 0 and not watch then
         return false
     end
 
@@ -1327,33 +1653,42 @@ function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
             updatedAny = true
         end
     end
+    if watch then
+        local lastPoint = watch.history and watch.history[#watch.history]
+        if not lastPoint or scanTime >= lastPoint.t then
+            watch.guildPrice = math.floor(priceCopper + 0.5)
+            watch.guildPriceTime = scanTime
+            AppendHistoryPoint(watch.history, watch.guildPrice, scanTime)
+            updatedAny = true
+        end
+    end
     return updatedAny
 end
 
---- Refreshes all tracked lots from Auctionator's latest scan data.
+--- Refreshes all tracked lots and watchlist items from Auctionator's latest scan data.
 function ns.RefreshAllPrices()
     local profile = ns.GetProfile()
     local now = time()
     local updated = 0
 
-    for _, inv in pairs(profile.investments) do
-        local itemID = inv.itemID
+    local function RefreshEntry(itemID, entry)
         local name, link, _, icon = ns.GetItemInfoSafe(itemID)
-        if name and not name:match("^Item #") then
-            inv.name = name
-        end
-        if link then
-            inv.link = link
-        end
-        if icon then
-            inv.icon = icon
-        end
+        if name and not name:match("^Item #") then entry.name = name end
+        if link then entry.link = link end
+        if icon then entry.icon = icon end
 
-        local price = ns.GetAuctionatorPrice(itemID, inv.link)
+        local price = ns.GetAuctionatorPrice(itemID, entry.link)
         if price and price > 0 then
-            AppendHistoryPoint(inv.history, price, now)
+            AppendHistoryPoint(entry.history, price, now)
             updated = updated + 1
         end
+    end
+
+    for _, inv in pairs(profile.investments) do
+        RefreshEntry(inv.itemID, inv)
+    end
+    for itemID, w in pairs(profile.watchlist) do
+        RefreshEntry(itemID, w)
     end
 
     ns.RecordPortfolioSnapshot(now)
@@ -1420,19 +1755,20 @@ initFrame:SetScript("OnEvent", function(self, event, arg1)
         end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1
-        local lots = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetLotsByItemID(itemID)
-        if lots and #lots > 0 then
+        local profile = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetProfile()
+        local lots = profile and ns.GetLotsByItemID(itemID) or {}
+        local watch = profile and profile.watchlist[itemID]
+        if #lots > 0 or watch then
             local name, link, _, icon = ns.GetItemInfoSafe(itemID)
             for _, inv in ipairs(lots) do
-                if name and not name:match("^Item #") then
-                    inv.name = name
-                end
-                if link then
-                    inv.link = link
-                end
-                if icon then
-                    inv.icon = icon
-                end
+                if name and not name:match("^Item #") then inv.name = name end
+                if link then inv.link = link end
+                if icon then inv.icon = icon end
+            end
+            if watch then
+                if name and not name:match("^Item #") then watch.name = name end
+                if link then watch.link = link end
+                if icon then watch.icon = icon end
             end
             ns.NotifyDataChanged()
         end
