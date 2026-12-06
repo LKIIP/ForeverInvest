@@ -65,11 +65,11 @@ function ns.CreateGraphWidget(parent)
     graph.titleText:SetPoint("TOPLEFT", graph, "TOPLEFT", 12, -8)
     graph.titleText:SetTextColor(1.0, 0.82, 0.0)
 
-    -- 5 horizontal grid lines + Y-axis labels
+    -- 5 low-key horizontal grid lines + Y-axis labels
     for i = 1, 5 do
         local gl = graph:CreateLine(nil, "BACKGROUND")
         gl:SetThickness(1)
-        gl:SetColorTexture(0.16, 0.19, 0.25, 0.55)
+        gl:SetColorTexture(0.32, 0.36, 0.44, 0.35)
         graph.gridLines[i] = gl
 
         local lbl = graph:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -186,6 +186,8 @@ function ns.CreateGraphWidget(parent)
                         local header
                         if d.isDailyBucket then
                             header = string.format("%s  (%d sale%s)", date("%Y-%m-%d", d.t), d.dayCount or 1, (d.dayCount or 1) == 1 and "" or "s")
+                        elseif d.isMergedBucket then
+                            header = string.format("%s  (%d sales)", date("%m/%d %H:%M", d.t), d.dayCount or 1)
                         elseif d.tradeName then
                             header = string.format("%s x%d  (%s)", d.tradeName, d.tradeQty or 1, date("%m/%d %H:%M", d.t))
                         else
@@ -200,7 +202,8 @@ function ns.CreateGraphWidget(parent)
                         end
                         if d.tradeProfit ~= nil then
                             local tc = d.tradeProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
-                            GameTooltip:AddDoubleLine(d.isDailyBucket and "Day Profit:" or "This Trade:", ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
+                            local periodLbl = d.isDailyBucket and "Day Profit:" or (d.isMergedBucket and "Period Profit:" or "This Trade:")
+                            GameTooltip:AddDoubleLine(periodLbl, ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
                         end
                     end
                     GameTooltip:Show()
@@ -285,6 +288,13 @@ function ns.CreateGraphWidget(parent)
 
         local isPctMode = (meta.mode == "percent")
         local hasRef = refPrice ~= nil and (refPrice > 0 or meta.allowZeroRef)
+        if isPctMode then
+            self.legendMarket:SetText("|cff3ddc84-- Cum. ROI|r   |cffffd100-- 0%|r   |cffcccccc· Period|r")
+        elseif not hasRef then
+            self.legendMarket:SetText("|cff4fd1c5-- Market|r   |cffcccccc· Scan|r")
+        else
+            self.legendMarket:SetText("|cff3ddc84-- Market|r   |cffffd100-- Break-Even|r   |cffcccccc· Scan|r")
+        end
 
         -- Determine Y bounds (include refPrice so break-even / 0% baseline is always visible)
         local minY = math.huge
@@ -449,6 +459,7 @@ function ns.CreateGraphWidget(parent)
                     tradeQty = coords[i].raw and coords[i].raw.tradeQty,
                     tradeProfit = coords[i].raw and coords[i].raw.tradeProfit,
                     isDailyBucket = coords[i].raw and coords[i].raw.isDailyBucket,
+                    isMergedBucket = coords[i].raw and coords[i].raw.isMergedBucket,
                     dayCount = coords[i].raw and coords[i].raw.dayCount,
                     sx = coords[i].x,
                     sy = coords[i].y,

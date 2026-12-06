@@ -1255,9 +1255,40 @@ function ns.BuildRealizedROISeries(timeframe)
         return (a.closedAt or 0) < (b.closedAt or 0)
     end)
 
+    -- Merge clustered sales (e.g. looting multiple AH mails at once) into clean time buckets
+    -- 24h -> 1-hour buckets; 7d -> 6-hour buckets (eliminates vertical zigzags on same X pixel)
+    local bucketSize = (timeframe == "24h") and 3600 or 21600
+    local bucketMap = {}
+    local bucketList = {}
+    for _, rec in ipairs(inWindow) do
+        local ts = rec.closedAt or time()
+        local bKey = math.floor(ts / bucketSize) * bucketSize
+        local b = bucketMap[bKey]
+        if not b then
+            b = {
+                t = ts,
+                bucketStart = bKey,
+                profit = 0,
+                cost = 0,
+                count = 0,
+                lastName = rec.name,
+                lastQty = rec.totalSoldQty,
+            }
+            bucketMap[bKey] = b
+            table.insert(bucketList, b)
+        end
+        b.t = math.max(b.t, ts)
+        b.profit = b.profit + (rec.realizedProfit or 0)
+        b.cost = b.cost + (rec.realizedCost or 0)
+        b.count = b.count + 1
+        b.lastName = rec.name
+        b.lastQty = rec.totalSoldQty
+    end
+    table.sort(bucketList, function(a, b) return a.bucketStart < b.bucketStart end)
+
     local points = {}
-    local firstTs = inWindow[1].closedAt or time()
-    local anchorTs = (seconds and cutoff < firstTs) and cutoff or (firstTs - 60)
+    local firstTs = bucketList[1].t
+    local anchorTs = (seconds and cutoff < firstTs) and cutoff or (firstTs - bucketSize)
     table.insert(points, {
         t = anchorTs,
         value = 0,
@@ -1268,18 +1299,20 @@ function ns.BuildRealizedROISeries(timeframe)
 
     local cumProfit = 0
     local cumCost = 0
-    for _, rec in ipairs(inWindow) do
-        cumProfit = cumProfit + (rec.realizedProfit or 0)
-        cumCost = cumCost + (rec.realizedCost or 0)
+    for _, b in ipairs(bucketList) do
+        cumProfit = cumProfit + b.profit
+        cumCost = cumCost + b.cost
         local roiPct = cumCost > 0 and ((cumProfit / cumCost) * 100) or 0
         table.insert(points, {
-            t = rec.closedAt or time(),
+            t = b.t,
             value = roiPct,
             cumProfit = cumProfit,
             cumCost = cumCost,
-            tradeName = rec.name,
-            tradeQty = rec.totalSoldQty,
-            tradeProfit = rec.realizedProfit,
+            tradeName = (b.count == 1) and b.lastName or nil,
+            tradeQty = (b.count == 1) and b.lastQty or nil,
+            dayCount = b.count,
+            tradeProfit = b.profit,
+            isMergedBucket = (b.count > 1),
         })
     end
 
