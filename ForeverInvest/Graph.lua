@@ -183,9 +183,14 @@ function ns.CreateGraphWidget(parent)
                         GameTooltip:AddLine("Window Start: " .. date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
                         GameTooltip:AddDoubleLine("Cumulative ROI:", "0.0%", 0.75, 0.8, 0.88, 1, 1, 1)
                     else
-                        local header = d.tradeName
-                            and string.format("%s x%d  (%s)", d.tradeName, d.tradeQty or 1, date("%m/%d %H:%M", d.t))
-                            or ("Sale: " .. date("%Y-%m-%d %H:%M", d.t))
+                        local header
+                        if d.isDailyBucket then
+                            header = string.format("%s  (%d sale%s)", date("%Y-%m-%d", d.t), d.dayCount or 1, (d.dayCount or 1) == 1 and "" or "s")
+                        elseif d.tradeName then
+                            header = string.format("%s x%d  (%s)", d.tradeName, d.tradeQty or 1, date("%m/%d %H:%M", d.t))
+                        else
+                            header = "Sale: " .. date("%Y-%m-%d %H:%M", d.t)
+                        end
                         GameTooltip:AddLine(header, 1, 1, 1)
                         local c = d.value >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
                         GameTooltip:AddDoubleLine("Cumulative ROI:", string.format("%+.1f%%", d.value), 0.75, 0.8, 0.88, c[1], c[2], c[3])
@@ -195,7 +200,7 @@ function ns.CreateGraphWidget(parent)
                         end
                         if d.tradeProfit ~= nil then
                             local tc = d.tradeProfit >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
-                            GameTooltip:AddDoubleLine("This Trade:", ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
+                            GameTooltip:AddDoubleLine(d.isDailyBucket and "Day Profit:" or "This Trade:", ns.FormatMoney(d.tradeProfit, true), 0.75, 0.8, 0.88, tc[1], tc[2], tc[3])
                         end
                     end
                     GameTooltip:Show()
@@ -443,6 +448,8 @@ function ns.CreateGraphWidget(parent)
                     tradeName = coords[i].raw and coords[i].raw.tradeName,
                     tradeQty = coords[i].raw and coords[i].raw.tradeQty,
                     tradeProfit = coords[i].raw and coords[i].raw.tradeProfit,
+                    isDailyBucket = coords[i].raw and coords[i].raw.isDailyBucket,
+                    dayCount = coords[i].raw and coords[i].raw.dayCount,
                     sx = coords[i].x,
                     sy = coords[i].y,
                     plotLeft = plotLeft,

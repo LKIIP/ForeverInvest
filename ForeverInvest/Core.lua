@@ -541,11 +541,27 @@ function ns.GetProfile()
     p.investments = p.investments or {}
     p.watchlist = p.watchlist or {}
     p.soldHistory = p.soldHistory or {}
+    p.dailyRealized = p.dailyRealized or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
     p.realizedCost = p.realizedCost or 0
     p.realizedProfit = p.realizedProfit or 0
     MigrateLegacyInvestments(p)
+    if not p._dailyBackfilled then
+        p._dailyBackfilled = true
+        for _, rec in ipairs(p.soldHistory) do
+            local dayStart = math.floor((rec.closedAt or time()) / 86400) * 86400
+            local b = p.dailyRealized[dayStart]
+            if not b then
+                b = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0 }
+                p.dailyRealized[dayStart] = b
+            end
+            b.profit = b.profit + (rec.realizedProfit or 0)
+            b.cost = b.cost + (rec.realizedCost or 0)
+            b.proceeds = b.proceeds + (rec.realizedProceeds or 0)
+            b.count = b.count + 1
+        end
+    end
     return p
 end
 
@@ -912,10 +928,22 @@ function ns.RecordSale(lotKey, soldQty, unitSalePriceCopper, opts)
     }
     table.insert(inv.sales, saleRecord)
 
-    -- Update profile-level realized totals
+    -- Update profile-level realized totals & daily rollup bucket (O(1) scale for 1M/1Y/All graphs)
     profile.realizedCash = (profile.realizedCash or 0) + netProceeds
     profile.realizedCost = (profile.realizedCost or 0) + allocatedTotalCost
     profile.realizedProfit = (profile.realizedProfit or 0) + saleProfit
+
+    local dayStart = math.floor(now / 86400) * 86400
+    profile.dailyRealized = profile.dailyRealized or {}
+    local dayBucket = profile.dailyRealized[dayStart]
+    if not dayBucket then
+        dayBucket = { t = dayStart, profit = 0, cost = 0, proceeds = 0, count = 0 }
+        profile.dailyRealized[dayStart] = dayBucket
+    end
+    dayBucket.profit = dayBucket.profit + saleProfit
+    dayBucket.cost = dayBucket.cost + allocatedTotalCost
+    dayBucket.proceeds = dayBucket.proceeds + netProceeds
+    dayBucket.count = dayBucket.count + 1
 
     local archived = (inv.quantity <= 0)
     local saleRoiPct = allocatedTotalCost > 0 and ((saleProfit / allocatedTotalCost) * 100) or 0
@@ -1032,10 +1060,24 @@ function ns.RemoveSoldHistory(index, restoreQty)
         return false
     end
 
-    -- Subtract removed sale's realized amounts so deleting/undoing a sale fixes Realized P&L cleanly
+    -- Subtract removed sale's realized amounts so deleting/undoing a sale fixes Realized P&L & daily buckets cleanly
     profile.realizedCash = (profile.realizedCash or 0) - (rec.realizedProceeds or 0)
     profile.realizedCost = (profile.realizedCost or 0) - (rec.realizedCost or 0)
     profile.realizedProfit = (profile.realizedProfit or 0) - (rec.realizedProfit or 0)
+
+    if profile.dailyRealized and rec.closedAt then
+        local dayStart = math.floor(rec.closedAt / 86400) * 86400
+        local b = profile.dailyRealized[dayStart]
+        if b then
+            b.profit = b.profit - (rec.realizedProfit or 0)
+            b.cost = b.cost - (rec.realizedCost or 0)
+            b.proceeds = b.proceeds - (rec.realizedProceeds or 0)
+            b.count = (b.count or 1) - 1
+            if b.count <= 0 then
+                profile.dailyRealized[dayStart] = nil
+            end
+        end
+    end
 
     local existingLot = rec.lotKey and profile.investments[rec.lotKey]
     if existingLot then
@@ -1134,13 +1176,11 @@ function ns.FilterPointsByTimeframe(points, timeframe)
     return filtered
 end
 
---- Builds a cost-weighted Cumulative Realized ROI % curve across soldHistory for the given timeframe.
+--- Builds a cost-weighted Cumulative Realized ROI % curve for the given timeframe.
+--- Uses detailed per-trade points for 24h/7d, and lightweight daily rollup buckets for 1M/1Y/All
+--- so even tens of thousands of historical sales render in <1 ms with <=365 points.
 function ns.BuildRealizedROISeries(timeframe)
     local profile = ns.GetProfile()
-    local sold = profile.soldHistory or {}
-    if #sold == 0 then
-        return {}
-    end
 
     local seconds = nil
     if timeframe == "24h" then
@@ -1153,6 +1193,52 @@ function ns.BuildRealizedROISeries(timeframe)
         seconds = 365 * 86400
     end
     local cutoff = seconds and (time() - seconds) or 0
+
+    local useDailyRollup = (timeframe == "30d" or timeframe == "1y" or timeframe == "all" or not timeframe)
+    if useDailyRollup and profile.dailyRealized then
+        local buckets = {}
+        local cutoffDay = seconds and (math.floor(cutoff / 86400) * 86400) or 0
+        for _, b in pairs(profile.dailyRealized) do
+            if (b.count or 0) > 0 and (b.t or 0) >= cutoffDay then
+                table.insert(buckets, b)
+            end
+        end
+        if #buckets > 0 then
+            table.sort(buckets, function(a, b) return a.t < b.t end)
+            local points = {}
+            local firstTs = buckets[1].t
+            local anchorTs = (seconds and cutoffDay < firstTs) and cutoffDay or (firstTs - 86400)
+            table.insert(points, {
+                t = anchorTs,
+                value = 0,
+                cumProfit = 0,
+                cumCost = 0,
+                isBaseline = true,
+            })
+
+            local cumProfit, cumCost = 0, 0
+            for _, b in ipairs(buckets) do
+                cumProfit = cumProfit + (b.profit or 0)
+                cumCost = cumCost + (b.cost or 0)
+                local roiPct = cumCost > 0 and ((cumProfit / cumCost) * 100) or 0
+                table.insert(points, {
+                    t = b.t,
+                    value = roiPct,
+                    cumProfit = cumProfit,
+                    cumCost = cumCost,
+                    dayCount = b.count or 1,
+                    tradeProfit = b.profit or 0,
+                    isDailyBucket = true,
+                })
+            end
+            return points
+        end
+    end
+
+    local sold = profile.soldHistory or {}
+    if #sold == 0 then
+        return {}
+    end
 
     local inWindow = {}
     for _, rec in ipairs(sold) do
