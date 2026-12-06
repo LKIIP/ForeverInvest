@@ -27,6 +27,140 @@ local function ApplyVerticalAreaFade(tex, r, g, b)
     tex:SetColorTexture(r, g, b, 0.12)
 end
 
+-- Builds calendar-aligned X-axis ticks (exact hours, midnights, Mondays, or 1st-of-month)
+local function BuildCalendarTicks(tMin, tMax, plotW)
+    local ticks = {}
+    local tSpan = tMax - tMin
+    if tSpan <= 0 then
+        return ticks
+    end
+
+    local maxTicks = math.max(2, math.min(10, math.floor(plotW / 62)))
+
+    if tSpan <= 36 * 3600 then
+        -- Intraday (e.g. 24h): snap to exact local hour boundaries
+        local steps = { 1, 2, 3, 4, 6, 8, 12 }
+        local stepH = 12
+        for _, s in ipairs(steps) do
+            if math.floor(tSpan / (s * 3600)) <= maxTicks then
+                stepH = s
+                break
+            end
+        end
+        local d = date("*t", tMin)
+        local startH
+        if d.min > 0 or d.sec > 0 then
+            startH = (math.floor(d.hour / stepH) + 1) * stepH
+        else
+            startH = math.ceil(d.hour / stepH) * stepH
+        end
+        local cur = { year = d.year, month = d.month, day = d.day, hour = startH, min = 0, sec = 0 }
+        local ts = time(cur)
+        local guard = 0
+        while ts and ts <= tMax and guard < 40 do
+            guard = guard + 1
+            if ts >= tMin then
+                local td = date("*t", ts)
+                local lbl = (td.hour == 0) and date("%m/%d", ts) or date("%H:%M", ts)
+                table.insert(ticks, { t = ts, label = lbl })
+            end
+            cur.hour = cur.hour + stepH
+            ts = time(cur)
+        end
+    elseif tSpan <= 14 * 86400 then
+        -- Multi-day (e.g. 7d): snap strictly to local midnight (00:00) of each day
+        local steps = { 1, 2, 3 }
+        local stepD = 3
+        for _, s in ipairs(steps) do
+            if math.floor(tSpan / (s * 86400)) <= maxTicks then
+                stepD = s
+                break
+            end
+        end
+        local d = date("*t", tMin)
+        local cur = { year = d.year, month = d.month, day = d.day, hour = 0, min = 0, sec = 0 }
+        local ts = time(cur)
+        if ts < tMin then
+            cur.day = cur.day + 1
+            ts = time(cur)
+        end
+        local guard = 0
+        while ts and ts <= tMax and guard < 40 do
+            guard = guard + 1
+            table.insert(ticks, { t = ts, label = date("%m/%d", ts) })
+            cur.day = cur.day + stepD
+            ts = time(cur)
+        end
+    elseif tSpan <= 60 * 86400 then
+        -- ~1M view: snap to Mondays at 00:00 (weekly boundaries)
+        local d = date("*t", tMin)
+        local cur = { year = d.year, month = d.month, day = d.day, hour = 0, min = 0, sec = 0 }
+        local ts = time(cur)
+        if ts < tMin then
+            cur.day = cur.day + 1
+            ts = time(cur)
+        end
+        -- Advance to next Monday (wday: 1=Sun, 2=Mon, ..., 7=Sat)
+        local td = date("*t", ts)
+        local daysToMon = (2 - td.wday) % 7
+        if daysToMon > 0 then
+            cur.day = cur.day + daysToMon
+            ts = time(cur)
+        end
+        local guard = 0
+        while ts and ts <= tMax and guard < 20 do
+            guard = guard + 1
+            table.insert(ticks, { t = ts, label = date("%m/%d", ts) })
+            cur.day = cur.day + 7
+            ts = time(cur)
+        end
+    else
+        -- 1Y / All view: snap to the 1st of each calendar month (or quarter/year) at 00:00
+        local approxMonths = tSpan / (30.4375 * 86400)
+        local steps = { 1, 2, 3, 6, 12 }
+        local stepM = 12
+        for _, s in ipairs(steps) do
+            if math.floor(approxMonths / s) <= maxTicks then
+                stepM = s
+                break
+            end
+        end
+        local d = date("*t", tMin)
+        local cur = { year = d.year, month = d.month, day = 1, hour = 0, min = 0, sec = 0 }
+        local ts = time(cur)
+        if ts < tMin then
+            cur.month = cur.month + 1
+            ts = time(cur)
+        end
+        local guard = 0
+        while ts and ts <= tMax and guard < 30 do
+            guard = guard + 1
+            local td = date("*t", ts)
+            local lbl
+            if stepM >= 12 then
+                lbl = date("%Y", ts)
+            elseif td.month == 1 or approxMonths > 14 then
+                lbl = date("%b '%y", ts)
+            else
+                lbl = date("%b", ts)
+            end
+            table.insert(ticks, { t = ts, label = lbl })
+            cur.month = cur.month + stepM
+            ts = time(cur)
+        end
+    end
+
+    -- Fallback for very narrow spans (< 1 hour) where no boundary lands inside
+    if #ticks < 2 then
+        ticks = {
+            { t = tMin, label = (tSpan <= 36 * 3600) and date("%H:%M", tMin) or date("%m/%d", tMin) },
+            { t = tMax, label = (tSpan <= 36 * 3600) and date("%H:%M", tMax) or date("%m/%d", tMax) },
+        }
+    end
+
+    return ticks
+end
+
 function ns.CreateGraphWidget(parent)
     local graph = CreateFrame("Frame", nil, parent, "BackdropTemplate")
     graph:SetBackdrop({
@@ -78,17 +212,18 @@ function ns.CreateGraphWidget(parent)
         graph.yLabels[i] = lbl
     end
 
-    -- 4 vertical grid lines + X-axis date labels
-    for i = 1, 4 do
+    -- 12 pooled vertical grid lines + X-axis calendar-aligned labels
+    for i = 1, 12 do
         local vgl = graph:CreateLine(nil, "BACKGROUND")
         vgl:SetThickness(1)
-        vgl:SetColorTexture(0.14, 0.17, 0.22, 0.45)
+        vgl:SetColorTexture(0.32, 0.36, 0.44, 0.28)
         vgl:Hide()
         graph.vGridLines[i] = vgl
 
         local lbl = graph:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         lbl:SetJustifyH("CENTER")
         lbl:SetTextColor(0.58, 0.63, 0.72)
+        lbl:Hide()
         graph.xLabels[i] = lbl
     end
 
@@ -146,6 +281,20 @@ function ns.CreateGraphWidget(parent)
             local dot = CreateFrame("Button", nil, graph)
             dot:SetSize(12, 12)
 
+            local bucketBorder = dot:CreateTexture(nil, "BORDER")
+            bucketBorder:SetSize(8, 8)
+            bucketBorder:SetPoint("CENTER")
+            bucketBorder:SetColorTexture(1.0, 0.82, 0.20, 0.95)
+            bucketBorder:Hide()
+            dot.bucketBorder = bucketBorder
+
+            local bucketBg = dot:CreateTexture(nil, "ARTWORK")
+            bucketBg:SetSize(6, 6)
+            bucketBg:SetPoint("CENTER")
+            bucketBg:SetColorTexture(0.06, 0.07, 0.09, 1.0)
+            bucketBg:Hide()
+            dot.bucketBg = bucketBg
+
             local ring = dot:CreateTexture(nil, "ARTWORK")
             ring:SetSize(7, 7)
             ring:SetPoint("CENTER")
@@ -163,10 +312,12 @@ function ns.CreateGraphWidget(parent)
                 if not self.pointData then
                     return
                 end
+                local d = self.pointData
+                local isBucket = d.isDailyBucket or d.isMergedBucket
+                self.ring:SetSize(isBucket and 10 or 7, isBucket and 10 or 7)
                 self.ring:Show()
                 self.tex:SetSize(5, 5)
 
-                local d = self.pointData
                 if d.plotBottom and d.plotTop and d.plotLeft and d.plotRight then
                     graph.crossV:SetStartPoint("BOTTOMLEFT", d.sx, d.plotBottom)
                     graph.crossV:SetEndPoint("BOTTOMLEFT", d.sx, d.plotTop)
@@ -176,7 +327,11 @@ function ns.CreateGraphWidget(parent)
                     graph.crossH:Show()
                 end
 
-                GameTooltip:SetOwner(self, "ANCHOR_TOP")
+                local anchor = "ANCHOR_TOP"
+                if d.plotLeft and d.plotRight and d.sx and d.sx > (d.plotLeft + (d.plotRight - d.plotLeft) * 0.65) then
+                    anchor = "ANCHOR_TOPLEFT"
+                end
+                GameTooltip:SetOwner(self, anchor)
                 GameTooltip:ClearLines()
                 if d.mode == "percent" then
                     if d.isBaseline then
@@ -249,7 +404,8 @@ function ns.CreateGraphWidget(parent)
             end)
             dot:SetScript("OnLeave", function(self)
                 self.ring:Hide()
-                self.tex:SetSize(4, 4)
+                local sz = self.baseSize or 4
+                self.tex:SetSize(sz, sz)
                 graph.crossV:Hide()
                 graph.crossH:Hide()
                 GameTooltip:Hide()
@@ -302,7 +458,7 @@ function ns.CreateGraphWidget(parent)
         local isPctMode = (meta.mode == "percent")
         local hasRef = refPrice ~= nil and (refPrice > 0 or meta.allowZeroRef)
         if isPctMode then
-            self.legendMarket:SetText("|cff3ddc84-- Cum. ROI|r   |cffffd100-- 0%|r   |cffcccccc· Period|r")
+            self.legendMarket:SetText("|cff3ddc84-- Cum. ROI|r   |cffffd100-- 0%|r   |cffffd100[·] Period|r   |cffcccccc· Trade|r")
         elseif not hasRef then
             self.legendMarket:SetText("|cff4fd1c5-- Market|r   |cffcccccc· Scan|r")
         else
@@ -453,12 +609,23 @@ function ns.CreateGraphWidget(parent)
                 local dot = AcquireScanPip(dotIdx)
                 dot:ClearAllPoints()
                 dot:SetPoint("CENTER", self, "BOTTOMLEFT", coords[i].x, coords[i].y)
+                local raw = coords[i].raw
+                local isPeriodBucket = raw and (raw.isDailyBucket or raw.isMergedBucket)
+                if isPeriodBucket then
+                    dot.bucketBorder:Show()
+                    dot.bucketBg:Show()
+                else
+                    dot.bucketBorder:Hide()
+                    dot.bucketBg:Hide()
+                end
                 -- Highlight the most recent scan slightly brighter
                 if i == n then
                     dot.tex:SetColorTexture(1, 1, 1, 1)
-                    dot.tex:SetSize(5, 5)
+                    dot.baseSize = isPeriodBucket and 4 or 5
+                    dot.tex:SetSize(dot.baseSize, dot.baseSize)
                 else
                     dot.tex:SetColorTexture(r, g, b, 0.95)
+                    dot.baseSize = 4
                     dot.tex:SetSize(4, 4)
                 end
                 dot.pointData = {
@@ -499,7 +666,7 @@ function ns.CreateGraphWidget(parent)
         self.latestTag.text:SetText(isPctMode and string.format("%+.1f%%", latestVal) or ns.FormatMoneyShort(latestVal))
         self.latestTag:Show()
 
-        -- Vertical grid lines + X-axis date labels
+        -- Calendar-aligned vertical grid lines + X-axis labels
         if n == 1 then
             local xl = self.xLabels[1]
             xl:ClearAllPoints()
@@ -507,25 +674,33 @@ function ns.CreateGraphWidget(parent)
             xl:SetText(date("%m/%d %H:%M", points[1].t))
             xl:Show()
         else
-            local labelCount = math.min(4, n)
-            for i = 1, labelCount do
-                local frac = (i - 1) / (labelCount - 1)
-                local ts = tMin + frac * tSpan
+            local ticks = BuildCalendarTicks(tMin, tMax, plotW)
+            local drawn = 0
+            local lastX = -1e9
+            for _, tick in ipairs(ticks) do
+                if drawn >= #self.vGridLines then break end
+                local frac = (tick.t - tMin) / tSpan
                 local xPos = plotLeft + frac * plotW
+                if xPos >= plotLeft - 0.5 and xPos <= plotRight + 0.5 and (xPos - lastX) >= 44 then
+                    drawn = drawn + 1
+                    lastX = xPos
 
-                local vgl = self.vGridLines[i]
-                vgl:SetStartPoint("BOTTOMLEFT", xPos, plotBottom)
-                vgl:SetEndPoint("BOTTOMLEFT", xPos, plotTop)
-                vgl:Show()
+                    local vgl = self.vGridLines[drawn]
+                    vgl:SetStartPoint("BOTTOMLEFT", xPos, plotBottom)
+                    vgl:SetEndPoint("BOTTOMLEFT", xPos, plotTop)
+                    vgl:Show()
 
-                local xl = self.xLabels[i]
-                xl:ClearAllPoints()
-                xl:SetPoint("TOP", self, "BOTTOMLEFT", xPos, plotBottom - 6)
-                xl:SetText(date("%m/%d", ts))
-                xl:Show()
+                    local xl = self.xLabels[drawn]
+                    xl:ClearAllPoints()
+                    xl:SetPoint("TOP", self, "BOTTOMLEFT", xPos, plotBottom - 6)
+                    xl:SetText(tick.label)
+                    xl:Show()
+                end
             end
         end
     end
 
     return graph
 end
+
+ns._BuildCalendarTicks = BuildCalendarTicks
