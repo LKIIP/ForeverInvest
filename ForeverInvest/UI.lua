@@ -1441,12 +1441,35 @@ local function BuildMainFrame()
         suggestFrame:Show()
     end
 
+    local searchDebounceSeq = 0
+    addItemBox:HookScript("OnEditFocusGained", function()
+        if ns.WarmItemSearchIndex then
+            ns.WarmItemSearchIndex()
+        end
+    end)
+
     addItemBox:HookScript("OnTextChanged", function(self)
         if not suppressSuggest then
             selectedSuggestID = nil
             selectedSuggestLink = nil
         end
-        UpdateSuggestions(self:GetText())
+        local text = self:GetText()
+        if suppressSuggest or not text or #text < 2 or text:find("|Hitem:") or text:match("^%s*%d+%s*$") then
+            searchDebounceSeq = searchDebounceSeq + 1
+            HideSuggestions()
+            return
+        end
+        searchDebounceSeq = searchDebounceSeq + 1
+        local mySeq = searchDebounceSeq
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                if mySeq == searchDebounceSeq and addItemBox:IsShown() then
+                    UpdateSuggestions(addItemBox:GetText())
+                end
+            end)
+        else
+            UpdateSuggestions(text)
+        end
     end)
 
     addItemBox:HookScript("OnEscapePressed", function()

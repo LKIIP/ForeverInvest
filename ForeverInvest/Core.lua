@@ -177,23 +177,129 @@ local function GetRawItemInfo(itemOrName)
     return nil
 end
 
-local function CollectKnownItemIDs()
-    local seen = {}
+local searchIndex = {}       -- [itemID] = entry table, or `false` if filtered out (trash/quest)
+local searchIndexList = {}   -- flat array of searchable entries for sub-ms scans
+local searchPendingIDs = {}  -- queue of itemIDs awaiting background indexing
+local searchPendingSet = {}  -- dedupe set for searchPendingIDs
+local searchPendingCursor = 1
+local searchWarmupRunning = false
+local searchUncachedSet = {} -- itemIDs waiting on GET_ITEM_INFO_RECEIVED from server
+local searchIndexWarmed = false
 
-    -- 1. Already tracked investments & watchlist items
+local SEARCH_BATCH_SIZE = 150
+local SEARCH_UNCACHED_CAP = 25 -- max server GetItemInfo requests per tick so we never flood WoW
+
+local function IsTrashOrNonInvestable(quality, classID, subClassID)
+    if quality ~= nil and quality == 0 then
+        return true -- Poor (gray vendor trash)
+    end
+    if classID == 12 then
+        return true -- Quest items
+    end
+    if classID == 15 and subClassID == 0 then
+        return true -- Miscellaneous -> Junk
+    end
+    return false
+end
+
+local function TryIndexItem(itemID, forceInclude)
+    itemID = tonumber(itemID)
+    if not itemID then
+        return true
+    end
+    local existing = searchIndex[itemID]
+    if existing ~= nil then
+        -- If previously filtered out but now explicitly tracked, re-evaluate when forceInclude is true
+        if existing ~= false or not forceInclude then
+            return true
+        end
+    end
+
+    local name, link, quality, _, _, _, _, _, _, icon, _, classID, subClassID = GetRawItemInfo(itemID)
+    if not name then
+        searchUncachedSet[itemID] = true
+        return false
+    end
+
+    searchUncachedSet[itemID] = nil
+    if not forceInclude and IsTrashOrNonInvestable(quality, classID, subClassID) then
+        searchIndex[itemID] = false
+        return true
+    end
+
+    local entry = {
+        itemID = itemID,
+        name = name,
+        lowerName = name:lower(),
+        link = link,
+        icon = icon or 134400,
+        quality = quality or 1,
+    }
+    searchIndex[itemID] = entry
+    table.insert(searchIndexList, entry)
+    return true
+end
+
+local function EnqueueSearchID(itemID)
+    itemID = tonumber(itemID)
+    if itemID and searchIndex[itemID] == nil and not searchPendingSet[itemID] then
+        searchPendingSet[itemID] = true
+        table.insert(searchPendingIDs, itemID)
+    end
+end
+
+local function StepSearchWarmup()
+    local processed = 0
+    local uncachedRequested = 0
+    local total = #searchPendingIDs
+
+    while searchPendingCursor <= total and processed < SEARCH_BATCH_SIZE do
+        local itemID = searchPendingIDs[searchPendingCursor]
+        searchPendingCursor = searchPendingCursor + 1
+        processed = processed + 1
+
+        if searchIndex[itemID] == nil then
+            local indexed = TryIndexItem(itemID, false)
+            if not indexed then
+                uncachedRequested = uncachedRequested + 1
+                if uncachedRequested >= SEARCH_UNCACHED_CAP then
+                    break
+                end
+            end
+        end
+    end
+
+    if searchPendingCursor <= total and C_Timer and C_Timer.After then
+        C_Timer.After(0.05, StepSearchWarmup)
+    else
+        searchWarmupRunning = false
+        searchIndexWarmed = true
+        wipe(searchPendingIDs)
+        wipe(searchPendingSet)
+        searchPendingCursor = 1
+    end
+end
+
+--- Incrementally warms the in-memory item search index in small non-blocking chunks.
+--- Safe to call multiple times (e.g. on login, after Auctionator scans, or when focusing the Add box).
+function ns.WarmItemSearchIndex(forceRebuildQueue)
+    if searchWarmupRunning and not forceRebuildQueue then
+        return
+    end
+
+    -- 1. Immediately index tracked investments, watchlist, and current bag items (always tiny & fast)
     if ForeverInvestDB and ForeverInvestDB.profiles then
         local profile = ns.GetProfile()
         for _, inv in pairs(profile.investments) do
             if inv.itemID then
-                seen[inv.itemID] = true
+                TryIndexItem(inv.itemID, true)
             end
         end
         for itemID in pairs(profile.watchlist) do
-            seen[itemID] = true
+            TryIndexItem(itemID, true)
         end
     end
 
-    -- 2. Items currently in player's bags
     local getNumSlots = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
     local getItemID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
     if getNumSlots and getItemID then
@@ -202,13 +308,13 @@ local function CollectKnownItemIDs()
             for slot = 1, slots do
                 local id = getItemID(bag, slot)
                 if id then
-                    seen[id] = true
+                    TryIndexItem(id, false)
                 end
             end
         end
     end
 
-    -- 3. Auctionator's saved price database (realm scan keys)
+    -- 2. Queue Auctionator's saved price database for background chunked indexing
     if type(AUCTIONATOR_PRICE_DATABASE) == "table" then
         local realm = GetRealmName()
         local faction = UnitFactionGroup("player")
@@ -229,7 +335,7 @@ local function CollectKnownItemIDs()
                 for key in pairs(db) do
                     local id = tonumber(tostring(key):match("^(%d+)"))
                     if id then
-                        seen[id] = true
+                        EnqueueSearchID(id)
                     end
                 end
             end
@@ -242,7 +348,7 @@ local function CollectKnownItemIDs()
                     for key in pairs(db) do
                         local id = tonumber(tostring(key):match("^(%d+)"))
                         if id then
-                            seen[id] = true
+                            EnqueueSearchID(id)
                         end
                     end
                 end
@@ -250,11 +356,31 @@ local function CollectKnownItemIDs()
         end
     end
 
-    return seen
+    if searchPendingCursor <= #searchPendingIDs and not searchWarmupRunning then
+        searchWarmupRunning = true
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.05, StepSearchWarmup)
+        else
+            StepSearchWarmup()
+        end
+    else
+        searchIndexWarmed = true
+    end
 end
 
---- Searches known/cached items by partial case-insensitive name.
---- Returns up to `maxResults` entries: { itemID, name, link, icon, price }.
+--- Called from GET_ITEM_INFO_RECEIVED to fold newly cached items into the search index.
+function ns.OnSearchItemInfoReceived(itemID, success)
+    if not itemID or not searchUncachedSet[itemID] then
+        return
+    end
+    searchUncachedSet[itemID] = nil
+    if success ~= false then
+        TryIndexItem(itemID, false)
+    end
+end
+
+--- Searches the prefiltered in-memory item index by partial case-insensitive name.
+--- Zero GetItemInfo loops during typing; only fetches Auctionator prices for the top `maxResults`.
 function ns.SearchItemsByName(query, maxResults)
     maxResults = maxResults or 8
     if type(query) ~= "string" then
@@ -265,12 +391,16 @@ function ns.SearchItemsByName(query, maxResults)
         return {}
     end
 
+    if not searchIndexWarmed and not searchWarmupRunning then
+        ns.WarmItemSearchIndex()
+    end
+
     local results = {}
     local added = {}
 
     -- Direct client cache hit first (works for exact cached item names)
-    local directName, directLink, _, _, _, _, _, _, _, directIcon = GetRawItemInfo(query)
-    if directName and directLink then
+    local directName, directLink, directQuality, _, _, _, _, _, _, directIcon, _, directClass, directSub = GetRawItemInfo(query)
+    if directName and directLink and not IsTrashOrNonInvestable(directQuality, directClass, directSub) then
         local id = ns.ExtractItemID(directLink)
         if id then
             added[id] = true
@@ -279,31 +409,26 @@ function ns.SearchItemsByName(query, maxResults)
                 name = directName,
                 link = directLink,
                 icon = directIcon or 134400,
-                price = ns.GetAuctionatorPrice(id, directLink),
                 exact = true,
             })
         end
     end
 
-    local knownIDs = CollectKnownItemIDs()
-    for itemID in pairs(knownIDs) do
-        if not added[itemID] then
-            local name, link, _, _, _, _, _, _, _, icon = GetRawItemInfo(itemID)
-            if name then
-                local lowerName = name:lower()
-                local pos = lowerName:find(q, 1, true)
-                if pos then
-                    added[itemID] = true
-                    table.insert(results, {
-                        itemID = itemID,
-                        name = name,
-                        link = link,
-                        icon = icon or 134400,
-                        price = ns.GetAuctionatorPrice(itemID, link),
-                        startsWith = (pos == 1),
-                        exact = (lowerName == q),
-                    })
-                end
+    -- Pure-Lua scan over prefiltered, pre-lowercased index (sub-millisecond)
+    for i = 1, #searchIndexList do
+        local entry = searchIndexList[i]
+        if not added[entry.itemID] then
+            local pos = entry.lowerName:find(q, 1, true)
+            if pos then
+                added[entry.itemID] = true
+                table.insert(results, {
+                    itemID = entry.itemID,
+                    name = entry.name,
+                    link = entry.link,
+                    icon = entry.icon,
+                    startsWith = (pos == 1),
+                    exact = (entry.lowerName == q),
+                })
             end
         end
     end
@@ -314,14 +439,14 @@ function ns.SearchItemsByName(query, maxResults)
         return a.name < b.name
     end)
 
-    if #results > maxResults then
-        local trimmed = {}
-        for i = 1, maxResults do
-            trimmed[i] = results[i]
-        end
-        return trimmed
+    local finalCount = math.min(#results, maxResults)
+    local trimmed = {}
+    for i = 1, finalCount do
+        local m = results[i]
+        m.price = ns.GetAuctionatorPrice(m.itemID, m.link)
+        trimmed[i] = m
     end
-    return results
+    return trimmed
 end
 
 --- Resolves an item link, numeric Item ID, or item name into (itemID, itemLink).
@@ -1784,6 +1909,7 @@ local function TryHookAuctionator()
                 ForeverInvestDB.lastScanTime = (GetServerTime and GetServerTime()) or time()
             end
             ns.RefreshAllPrices()
+            ns.WarmItemSearchIndex()
         end)
         if ok then
             auctionatorHooked = true
@@ -1791,7 +1917,7 @@ local function TryHookAuctionator()
     end
 end
 
-initFrame:SetScript("OnEvent", function(self, event, arg1)
+initFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 == addonName then
             ForeverInvestDB = ForeverInvestDB or {}
@@ -1819,8 +1945,12 @@ initFrame:SetScript("OnEvent", function(self, event, arg1)
         C_Timer.After(2, function()
             ns.RefreshAllPrices()
         end)
+        C_Timer.After(3, function()
+            ns.WarmItemSearchIndex()
+        end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1
+        ns.OnSearchItemInfoReceived(itemID, arg2)
         local profile = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetProfile()
         local lots = profile and ns.GetLotsByItemID(itemID) or {}
         local watch = profile and profile.watchlist[itemID]
