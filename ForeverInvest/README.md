@@ -25,5 +25,7 @@ World of Warcraft\_forever_\Interface\AddOns\ForeverInvest\
 
 ## Commands
 - `/fi` or `/invest` — Open or close the window (or click the minimap button).
-- `/fi scan` — Scan only your tracked items via Auctionator (AH must be open).
+- `/fi scan` — Scan all tracked items (Active + Watchlist) via Auctionator; automatically uses Full Scan when 18+ items are queued and Full Scan is ready.
+- `/fi scan a` — Scan only your Active investments (AH must be open).
+- `/fi scan w` — Scan only your Watchlist items (AH must be open).
 - `/fi guildsync` — Request newer prices for your tracked items from online guildmates.

@@ -95,6 +95,22 @@ local function CreateStyledEditBox(parent, width, height, placeholder)
     return eb
 end
 
+local function RunScanAndReport(scope)
+    local scopeLabel = (scope == "active") and "active" or ((scope == "watchlist") and "watchlist" or "tracked")
+    local ok, result, mode = ns.ScanTrackedItems(scope)
+    if ok then
+        if mode == "full" then
+            print(string.format("|cff4fd1c5[ForeverInvest]|r Running Auctionator Full Scan (faster than scanning %d %s item(s) individually)...", result, scopeLabel))
+        elseif mode == "partial_cd" then
+            print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d %s item(s) via Auctionator (Full Scan on cooldown)...", result, scopeLabel))
+        else
+            print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d %s item(s) via Auctionator...", result, scopeLabel))
+        end
+    else
+        print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
+    end
+end
+
 local function AttachTooltip(frame, title, desc, anchor)
     frame:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, anchor or "ANCHOR_BOTTOMLEFT")
@@ -939,7 +955,7 @@ local function BuildMainFrame()
     -- Popover 2: Sync Dropdown Menu (to the left of the cogwheel)
     local syncMenu = CreateFrame("Frame", nil, f, "BackdropTemplate")
     syncMenu:SetFrameStrata("DIALOG")
-    syncMenu:SetSize(182, 102)
+    syncMenu:SetSize(182, 158)
     syncMenu:SetPoint("TOPRIGHT", syncDropBtn, "BOTTOMRIGHT", 0, -4)
     StyleMenuPopover(syncMenu)
     syncMenu:Hide()
@@ -955,16 +971,27 @@ local function BuildMainFrame()
             end,
         },
         {
-            text = "Scan Tracked (AH)",
-            title = "Scan Tracked Items (AH)",
-            desc = "Uses Auctionator to scan only your tracked investments instead of a full scan. Requires the Auction House to be open.",
+            text = "Scan All (AH)",
+            title = "Scan All Tracked (AH)  [/fi scan]",
+            desc = "Scans Active + Watchlist items. Automatically switches to Auctionator Full Scan when 18+ items are queued and Full Scan is ready.",
             onClick = function()
-                local ok, result = ns.ScanTrackedItems()
-                if ok then
-                    print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d tracked item(s) via Auctionator...", result))
-                else
-                    print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
-                end
+                RunScanAndReport("all")
+            end,
+        },
+        {
+            text = "Scan Active (AH)",
+            title = "Scan Active Only (AH)  [/fi scan a]",
+            desc = "Scans only your Active portfolio items. Automatically uses Full Scan if 18+ items and ready.",
+            onClick = function()
+                RunScanAndReport("active")
+            end,
+        },
+        {
+            text = "Scan Watchlist (AH)",
+            title = "Scan Watchlist Only (AH)  [/fi scan w]",
+            desc = "Scans only your Watchlist items. Automatically uses Full Scan if 18+ items and ready.",
+            onClick = function()
+                RunScanAndReport("watchlist")
             end,
         },
         {
@@ -2050,14 +2077,15 @@ function ns.InitUI()
     SLASH_FOREVERINVEST1 = "/fi"
     SLASH_FOREVERINVEST2 = "/invest"
     SlashCmdList["FOREVERINVEST"] = function(msg)
-        local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-        if cmd == "scan" then
-            local ok, result = ns.ScanTrackedItems()
-            if ok then
-                print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d tracked item(s) via Auctionator...", result))
-            else
-                print("|cfff05c5c[ForeverInvest]|r " .. tostring(result))
-            end
+        local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+        if cmd == "scan" or cmd == "scan all" then
+            RunScanAndReport("all")
+            return
+        elseif cmd == "scan a" or cmd == "scan active" then
+            RunScanAndReport("active")
+            return
+        elseif cmd == "scan w" or cmd == "scan watch" or cmd == "scan watchlist" then
+            RunScanAndReport("watchlist")
             return
         elseif cmd == "guildsync" or cmd == "gsync" then
             local ok, result = ns.RequestGuildSync()

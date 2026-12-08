@@ -395,19 +395,63 @@ function ns.IsAuctionHouseOpen()
         or false
 end
 
---- Triggers a targeted Auctionator scan for ONLY the currently tracked investments.
-function ns.ScanTrackedItems()
+local FULL_SCAN_THRESHOLD = 18 -- 18+ unique items: Full Scan is typically faster than sequential targeted queries
+
+local function GetAuctionatorFullScanFrame()
+    if Auctionator and Auctionator.State and Auctionator.State.FullScanFrameRef
+        and type(Auctionator.State.FullScanFrameRef.InitiateScan) == "function" then
+        return Auctionator.State.FullScanFrameRef
+    end
+    if _G.AuctionatorFullScanFrame and type(_G.AuctionatorFullScanFrame.InitiateScan) == "function" then
+        return _G.AuctionatorFullScanFrame
+    end
+    return nil
+end
+
+--- Returns true if Auctionator's Full Scan can currently run (frame available & off 15-min cooldown).
+function ns.CanRunFullScan()
+    if not GetAuctionatorFullScanFrame() then
+        return false
+    end
+    if type(CanSendAuctionQuery) == "function" then
+        local _, canQueryAll = CanSendAuctionQuery()
+        return canQueryAll == true
+    end
+    local lastScan = (type(AUCTIONATOR_LAST_SCAN_TIME) == "number") and AUCTIONATOR_LAST_SCAN_TIME or 0
+    return (time() - lastScan) >= 900
+end
+
+--- Triggers Auctionator's built-in Full Scan if available.
+function ns.TriggerAuctionatorFullScan()
+    local frame = GetAuctionatorFullScanFrame()
+    if not frame then
+        return false
+    end
+    local ok = pcall(frame.InitiateScan, frame)
+    return ok == true
+end
+
+--- Triggers an Auctionator scan for tracked items.
+--- `scope`: "all" (default), "active" / "a", or "watchlist" / "w" / "watch".
+--- Automatically switches to Auctionator's Full Scan when `>= FULL_SCAN_THRESHOLD` items
+--- are queued and Full Scan is off cooldown.
+function ns.ScanTrackedItems(scope)
     if not (Auctionator and Auctionator.API and Auctionator.API.v1) then
         return false, "Auctionator is not loaded."
     end
 
-    local multiSearch = Auctionator.API.v1.MultiSearchExact or Auctionator.API.v1.MultiSearch
-    if type(multiSearch) ~= "function" then
-        return false, "This version of Auctionator does not expose MultiSearchExact/MultiSearch."
-    end
-
     if not ns.IsAuctionHouseOpen() then
         return false, "Open the Auction House first to scan your tracked investments."
+    end
+
+    local normScope = "all"
+    if type(scope) == "string" then
+        local s = scope:lower()
+        if s == "active" or s == "a" then
+            normScope = "active"
+        elseif s == "watchlist" or s == "watch" or s == "w" then
+            normScope = "watchlist"
+        end
     end
 
     local profile = ns.GetProfile()
@@ -429,15 +473,36 @@ function ns.ScanTrackedItems()
         end
     end
 
-    for _, inv in pairs(profile.investments) do
-        CollectScanName(inv.itemID, inv)
+    if normScope == "all" or normScope == "active" then
+        for _, inv in pairs(profile.investments) do
+            CollectScanName(inv.itemID, inv)
+        end
     end
-    for itemID, w in pairs(profile.watchlist) do
-        CollectScanName(itemID, w)
+    if normScope == "all" or normScope == "watchlist" then
+        for itemID, w in pairs(profile.watchlist) do
+            CollectScanName(itemID, w)
+        end
     end
 
     if #searchStrings == 0 then
-        return false, "No tracked investments with resolved item names to scan."
+        if normScope == "active" then
+            return false, "No active investments with resolved item names to scan."
+        elseif normScope == "watchlist" then
+            return false, "No watchlist items with resolved item names to scan."
+        end
+        return false, "No tracked items with resolved item names to scan."
+    end
+
+    -- Auto-switch to Full Scan when it will be faster than querying every item individually
+    if #searchStrings >= FULL_SCAN_THRESHOLD and ns.CanRunFullScan() then
+        if ns.TriggerAuctionatorFullScan() then
+            return true, #searchStrings, "full"
+        end
+    end
+
+    local multiSearch = Auctionator.API.v1.MultiSearchExact or Auctionator.API.v1.MultiSearch
+    if type(multiSearch) ~= "function" then
+        return false, "This version of Auctionator does not expose MultiSearchExact/MultiSearch."
     end
 
     local ok, err = pcall(multiSearch, ADDON_CALLER_ID, searchStrings)
@@ -445,7 +510,8 @@ function ns.ScanTrackedItems()
         return false, "Auctionator scan failed: " .. tostring(err)
     end
 
-    return true, #searchStrings
+    local mode = (#searchStrings >= FULL_SCAN_THRESHOLD) and "partial_cd" or "partial"
+    return true, #searchStrings, mode
 end
 
 --------------------------------------------------------------------------------
