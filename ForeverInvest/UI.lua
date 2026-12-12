@@ -2581,23 +2581,43 @@ local function CreateMinimapButton()
 end
 
 --------------------------------------------------------------------------------
--- TradeSkill / Profession Window "+ Watch (FI)" Button
+-- TradeSkill / Professions Window "+ Watch (FI)" Button
+-- Supports both Modern ProfessionsFrame (WoW Forever 1.60.1) and legacy TradeSkillFrame.
 --------------------------------------------------------------------------------
 
 local tsWatchBtn = nil
 local tsHookedUpdate = false
 
 local function GetSelectedTradeSkillOutput()
-    if type(GetTradeSkillSelectionIndex) ~= "function" or type(GetTradeSkillItemLink) ~= "function" then
-        return nil, nil
+    -- 1. Modern ProfessionsFrame (WoW Forever 1.60.1 / Retail)
+    if ProfessionsFrame and ProfessionsFrame.CraftingPage and ProfessionsFrame.CraftingPage.SchematicForm then
+        local form = ProfessionsFrame.CraftingPage.SchematicForm
+        local recipeInfo = (form.GetRecipeInfo and form:GetRecipeInfo()) or form.currentRecipeInfo
+        local recipeID = recipeInfo and recipeInfo.recipeID
+        if recipeID and C_TradeSkillUI then
+            local link = C_TradeSkillUI.GetRecipeItemLink and C_TradeSkillUI.GetRecipeItemLink(recipeID) or nil
+            local itemID = link and ns.ExtractItemID(link) or nil
+            if not itemID and C_TradeSkillUI.GetRecipeSchematic then
+                local schematic = C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+                itemID = schematic and schematic.outputItemID or nil
+            end
+            if itemID then
+                return itemID, link
+            end
+        end
     end
-    local idx = GetTradeSkillSelectionIndex()
-    if not idx or idx <= 0 then
-        return nil, nil
+
+    -- 2. Legacy Classic TradeSkillFrame fallback
+    if type(GetTradeSkillSelectionIndex) == "function" and type(GetTradeSkillItemLink) == "function" then
+        local idx = GetTradeSkillSelectionIndex()
+        if idx and idx > 0 then
+            local link = GetTradeSkillItemLink(idx)
+            local itemID = link and ns.ExtractItemID(link) or nil
+            return itemID, link
+        end
     end
-    local link = GetTradeSkillItemLink(idx)
-    local itemID = link and ns.ExtractItemID(link) or nil
-    return itemID, link
+
+    return nil, nil
 end
 
 local function UpdateTradeSkillWatchButton()
@@ -2620,7 +2640,72 @@ local function UpdateTradeSkillWatchButton()
     tsWatchBtn:Show()
 end
 
+local function OnTradeSkillWatchClick()
+    local itemID, link = GetSelectedTradeSkillOutput()
+    if not itemID then return end
+
+    local profile = ns.GetProfile()
+    local existing = profile.watchlist[itemID]
+    if existing and existing.trackMats then
+        local f = BuildMainFrame()
+        sidebarMode = "watch"
+        selectedWatchItemID = itemID
+        f:Show()
+        RefreshUI()
+        return
+    end
+
+    local ok = ns.AddWatchlistItem(itemID, link)
+    if ok then
+        local impOk, impCount = ns.ImportRecipeFromTradeSkill(itemID)
+        if not impOk then
+            ns.SetWatchlistTrackMats(itemID, true)
+        end
+        local name = (profile.watchlist[itemID] and profile.watchlist[itemID].name) or ("Item #" .. itemID)
+        print(string.format(
+            "|cff4fd1c5[ForeverInvest]|r Watching %s%s.",
+            link or name,
+            impOk and string.format(" (+ %d crafting mat(s))", impCount or 0) or " (Track Mats enabled)"
+        ))
+        UpdateTradeSkillWatchButton()
+    end
+end
+
 local function EnsureTradeSkillWatchButton()
+    -- 1. Modern ProfessionsFrame (WoW Forever 1.60.1)
+    if ProfessionsFrame and ProfessionsFrame.CraftingPage and ProfessionsFrame.CraftingPage.SchematicForm then
+        local form = ProfessionsFrame.CraftingPage.SchematicForm
+        if not tsWatchBtn then
+            tsWatchBtn = CreateStyledButton(form, 102, 22, "+ Watch (FI)")
+            tsWatchBtn:SetPoint("BOTTOMLEFT", form, "BOTTOMLEFT", 18, 10)
+            tsWatchBtn:SetFrameLevel(((form.GetFrameLevel and form:GetFrameLevel()) or 1) + 10)
+            AttachTooltip(
+                tsWatchBtn,
+                "Watch Recipe in ForeverInvest",
+                "Adds this crafted item to your ForeverInvest Watchlist with Track Mats enabled (auto-importing its reagents), or opens it in ForeverInvest if already watched."
+            )
+            tsWatchBtn:SetScript("OnClick", OnTradeSkillWatchClick)
+        end
+
+        if not tsHookedUpdate then
+            tsHookedUpdate = true
+            if type(form.Init) == "function" then
+                hooksecurefunc(form, "Init", function()
+                    C_Timer.After(0, UpdateTradeSkillWatchButton)
+                end)
+            end
+            if ProfessionsFrame.HookScript then
+                ProfessionsFrame:HookScript("OnShow", function()
+                    C_Timer.After(0.05, UpdateTradeSkillWatchButton)
+                end)
+            end
+        end
+
+        UpdateTradeSkillWatchButton()
+        return
+    end
+
+    -- 2. Legacy Classic TradeSkillFrame fallback
     if not TradeSkillFrame then
         return
     end
@@ -2633,36 +2718,7 @@ local function EnsureTradeSkillWatchButton()
             "Watch Recipe in ForeverInvest",
             "Adds this crafted item to your ForeverInvest Watchlist with Track Mats enabled (auto-importing its reagents), or opens it in ForeverInvest if already watched."
         )
-        tsWatchBtn:SetScript("OnClick", function()
-            local itemID, link = GetSelectedTradeSkillOutput()
-            if not itemID then return end
-
-            local profile = ns.GetProfile()
-            local existing = profile.watchlist[itemID]
-            if existing and existing.trackMats then
-                local f = BuildMainFrame()
-                sidebarMode = "watch"
-                selectedWatchItemID = itemID
-                f:Show()
-                RefreshUI()
-                return
-            end
-
-            local ok = ns.AddWatchlistItem(itemID, link)
-            if ok then
-                local impOk, impCount = ns.ImportRecipeFromTradeSkill(itemID)
-                if not impOk then
-                    ns.SetWatchlistTrackMats(itemID, true)
-                end
-                local name = (profile.watchlist[itemID] and profile.watchlist[itemID].name) or ("Item #" .. itemID)
-                print(string.format(
-                    "|cff4fd1c5[ForeverInvest]|r Watching %s%s.",
-                    link or name,
-                    impOk and string.format(" (+ %d crafting mat(s))", impCount or 0) or " (Track Mats enabled)"
-                ))
-                UpdateTradeSkillWatchButton()
-            end
-        end)
+        tsWatchBtn:SetScript("OnClick", OnTradeSkillWatchClick)
     end
 
     if not tsHookedUpdate and type(TradeSkillFrame_Update) == "function" then
@@ -2680,12 +2736,12 @@ local function InitTradeSkillWatchButton()
     tsFrame:RegisterEvent("ADDON_LOADED")
     tsFrame:SetScript("OnEvent", function(_, event, arg1)
         if event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
-            EnsureTradeSkillWatchButton()
-        elseif event == "ADDON_LOADED" and arg1 == "Blizzard_TradeSkillUI" then
-            EnsureTradeSkillWatchButton()
+            C_Timer.After(0.05, EnsureTradeSkillWatchButton)
+        elseif event == "ADDON_LOADED" and (arg1 == "Blizzard_Professions" or arg1 == "Blizzard_TradeSkillUI") then
+            C_Timer.After(0.05, EnsureTradeSkillWatchButton)
         end
     end)
-    if TradeSkillFrame then
+    if ProfessionsFrame or TradeSkillFrame then
         EnsureTradeSkillWatchButton()
     end
 end
