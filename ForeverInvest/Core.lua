@@ -2065,7 +2065,146 @@ function ns.RecordWatchlistCraftSnapshot(w, now)
     return false
 end
 
+--- Looks up a crafting recipe for `itemID`.
+--- Priority 1: Account-wide learned `ForeverInvestDB.recipeCache` (captures WoW Forever custom/patched recipes).
+--- Priority 2: Built-in WoW Forever 1.60.1 table (`ns.BuiltinRecipes`).
+function ns.GetRecipeForItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID then return nil end
+
+    local cached = ForeverInvestDB and ForeverInvestDB.recipeCache and ForeverInvestDB.recipeCache[itemID]
+    if cached and cached.r and #cached.r > 0 then
+        local mats = {}
+        for _, pair in ipairs(cached.r) do
+            table.insert(mats, { itemID = pair[1], qty = pair[2] or 1 })
+        end
+        return { yield = math.max(1, tonumber(cached.y) or 1), mats = mats, source = "cache" }
+    end
+
+    local builtin = ns.BuiltinRecipes and ns.BuiltinRecipes[itemID]
+    if builtin and builtin[2] and #builtin[2] > 0 then
+        local mats = {}
+        for _, pair in ipairs(builtin[2]) do
+            table.insert(mats, { itemID = pair[1], qty = pair[2] or 1 })
+        end
+        return { yield = math.max(1, tonumber(builtin[1]) or 1), mats = mats, source = "builtin" }
+    end
+
+    return nil
+end
+
+--- Returns true if `itemID` is a known craftable item (in account cache or built-in Forever 1.60.1 table).
+function ns.HasRecipeForItem(itemID)
+    return ns.GetRecipeForItem(itemID) ~= nil
+end
+
+--- Passively caches all recipes from the currently open Profession window into account-wide `ForeverInvestDB.recipeCache`.
+function ns.CacheOpenTradeSkillRecipes()
+    if not ForeverInvestDB then return 0 end
+    ForeverInvestDB.recipeCache = ForeverInvestDB.recipeCache or {}
+    local learned = 0
+
+    if type(GetNumTradeSkills) == "function" and type(GetTradeSkillItemLink) == "function" then
+        local numSkills = GetNumTradeSkills() or 0
+        for i = 1, numSkills do
+            local itemLink = GetTradeSkillItemLink(i)
+            local outID = itemLink and ns.ExtractItemID(itemLink) or nil
+            if outID then
+                local numReagents = (type(GetTradeSkillNumReagents) == "function" and GetTradeSkillNumReagents(i)) or 0
+                if numReagents > 0 then
+                    local reagents = {}
+                    for r = 1, numReagents do
+                        local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(i, r) or nil
+                        local rID = rLink and ns.ExtractItemID(rLink) or nil
+                        local _, _, rCount = nil, nil, 1
+                        if type(GetTradeSkillReagentInfo) == "function" then
+                            _, _, rCount = GetTradeSkillReagentInfo(i, r)
+                        end
+                        if rID then
+                            table.insert(reagents, { rID, math.max(1, math.floor(tonumber(rCount) or 1)) })
+                        end
+                    end
+                    if #reagents > 0 then
+                        local yieldQty = 1
+                        if type(GetTradeSkillNumMade) == "function" then
+                            local minM, maxM = GetTradeSkillNumMade(i)
+                            if minM and minM > 0 then
+                                yieldQty = math.max(1, math.floor(((minM + (maxM or minM)) / 2) + 0.5))
+                            end
+                        end
+                        ForeverInvestDB.recipeCache[outID] = { y = yieldQty, r = reagents }
+                        learned = learned + 1
+                    end
+                end
+            end
+        end
+    elseif C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function"
+        and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
+        local recipeIDs = C_TradeSkillUI.GetAllRecipeIDs() or {}
+        for _, recipeID in ipairs(recipeIDs) do
+            local schematic = C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+            if schematic and schematic.outputItemID and schematic.reagentSlotSchematics then
+                local reagents = {}
+                for _, slot in ipairs(schematic.reagentSlotSchematics) do
+                    if slot.required ~= false and slot.reagents and slot.reagents[1] and slot.reagents[1].itemID then
+                        table.insert(reagents, { slot.reagents[1].itemID, math.max(1, math.floor(tonumber(slot.quantityRequired) or 1)) })
+                    end
+                end
+                if #reagents > 0 then
+                    local yieldQty = 1
+                    if schematic.quantityMin and schematic.quantityMin > 0 then
+                        yieldQty = math.max(1, math.floor(((schematic.quantityMin + (schematic.quantityMax or schematic.quantityMin)) / 2) + 0.5))
+                    end
+                    ForeverInvestDB.recipeCache[schematic.outputItemID] = { y = yieldQty, r = reagents }
+                    learned = learned + 1
+                end
+            end
+        end
+    end
+
+    return learned
+end
+
+--- Builds an Auctionator Shopping List import string for a Watchlist item's crafting mats.
+--- Format: `ListName^"Mat 1"^"Mat 2"^...`
+function ns.ExportWatchlistShoppingList(watchItemID)
+    watchItemID = tonumber(watchItemID)
+    local profile = ns.GetProfile()
+    local w = watchItemID and profile.watchlist[watchItemID]
+    if not w or not w.mats or #w.mats == 0 then
+        return nil, "No crafting mats configured for this item."
+    end
+
+    local listName = (w.name or ("Item #" .. tostring(w.itemID))) .. " Mats"
+    local terms = {}
+    local rawNames = {}
+    local seen = {}
+    for _, mat in ipairs(w.mats) do
+        local name = mat.name
+        if (not name or name:match("^Item #")) and mat.itemID then
+            local fetched = ns.GetItemInfoSafe(mat.itemID)
+            if fetched and not fetched:match("^Item #") then
+                name = fetched
+                mat.name = fetched
+            end
+        end
+        if name and not name:match("^Item #") and not seen[name] then
+            seen[name] = true
+            table.insert(rawNames, name)
+            table.insert(terms, '"' .. name .. '"')
+        end
+    end
+
+    if #terms == 0 then
+        return nil, "No resolved material names available yet."
+    end
+
+    local exportStr = listName .. "^" .. table.concat(terms, "^")
+    return exportStr, listName, rawNames
+end
+
 --- Opt-in toggle for tracking crafting materials on a Watchlist item.
+--- Automatically populates reagents from the account cache or built-in Forever 1.60.1 table if empty.
 function ns.SetWatchlistTrackMats(itemID, enabled)
     itemID = tonumber(itemID)
     local profile = ns.GetProfile()
@@ -2078,6 +2217,22 @@ function ns.SetWatchlistTrackMats(itemID, enabled)
     w.craftHistory = w.craftHistory or {}
     w.craftYield = math.max(1, math.floor(tonumber(w.craftYield) or 1))
     if w.trackMats then
+        if #w.mats == 0 then
+            local rec = ns.GetRecipeForItem(itemID)
+            if rec and rec.mats and #rec.mats > 0 then
+                w.craftYield = rec.yield or 1
+                for _, m in ipairs(rec.mats) do
+                    local mName, mLink, _, mIcon = ns.GetItemInfoSafe(m.itemID)
+                    table.insert(w.mats, {
+                        itemID = m.itemID,
+                        name = mName,
+                        link = mLink,
+                        icon = mIcon,
+                        qty = m.qty or 1,
+                    })
+                end
+            end
+        end
         ns.RecordWatchlistCraftSnapshot(w, time())
     end
     ns.NotifyDataChanged()
@@ -2363,6 +2518,7 @@ local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("ADDON_LOADED")
 initFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 initFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+pcall(initFrame.RegisterEvent, initFrame, "TRADE_SKILL_SHOW")
 
 local auctionatorHooked = false
 
@@ -2415,6 +2571,10 @@ initFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
         end)
         C_Timer.After(3, function()
             ns.WarmItemSearchIndex()
+        end)
+    elseif event == "TRADE_SKILL_SHOW" then
+        C_Timer.After(0.2, function()
+            ns.CacheOpenTradeSkillRecipes()
         end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1

@@ -709,12 +709,27 @@ local function RefreshUI()
                 ))
             end
 
-            mainFrame.watchTrackMatsCheck:SetChecked(w.trackMats == true)
-            mainFrame.watchTrackMatsCheck:Show()
-            mainFrame.watchTrackMatsLabel:Show()
-            if w.trackMats then
-                mainFrame.watchRecipeBtn:SetText(matCount > 0 and string.format("Recipe (%d)", matCount) or "Set Recipe")
-                mainFrame.watchRecipeBtn:Show()
+            local isCraftable = (ns.HasRecipeForItem and ns.HasRecipeForItem(w.itemID))
+                or (w.trackMats == true)
+                or (w.mats and #w.mats > 0)
+
+            mainFrame.watchConvertBtn:ClearAllPoints()
+            if isCraftable then
+                mainFrame.watchTrackMatsCheck:SetChecked(w.trackMats == true)
+                mainFrame.watchTrackMatsCheck:ClearAllPoints()
+                if w.trackMats then
+                    mainFrame.watchTrackMatsCheck:SetPoint("TOP", mainFrame.portfolioHint, "BOTTOM", -186, -6)
+                    mainFrame.watchRecipeBtn:SetText(matCount > 0 and string.format("Recipe (%d)", matCount) or "Set Recipe")
+                    mainFrame.watchRecipeBtn:Show()
+                    mainFrame.watchConvertBtn:SetPoint("LEFT", mainFrame.watchRecipeBtn, "RIGHT", 8, 0)
+                else
+                    mainFrame.watchTrackMatsCheck:SetPoint("TOP", mainFrame.portfolioHint, "BOTTOM", -142, -6)
+                    mainFrame.watchConvertBtn:SetPoint("LEFT", mainFrame.watchTrackMatsLabel, "RIGHT", 10, 0)
+                end
+                mainFrame.watchTrackMatsCheck:Show()
+                mainFrame.watchTrackMatsLabel:Show()
+            else
+                mainFrame.watchConvertBtn:SetPoint("TOP", mainFrame.portfolioHint, "BOTTOM", -44, -6)
             end
             mainFrame.watchConvertBtn:Show()
             mainFrame.watchRemoveBtn:Show()
@@ -2122,8 +2137,72 @@ local function BuildRecipePopup()
     local closeBtn = CreateFrame("Button", nil, p, "UIPanelCloseButton")
     closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -4, -4)
 
-    -- Top toolbar: Import from Profession + Craft Yield
-    local importBtn = CreateStyledButton(p, 152, 22, "Import from Profession")
+    -- Top toolbar: Import Profession + Export Shopping List + Craft Yield
+    local exportPopup = nil
+    local function ShowExportShoppingListPopup(exportStr, listName, rawNames)
+        if not exportPopup then
+            local ep = CreateFrame("Frame", "ForeverInvestExportPopup", UIParent, "BackdropTemplate")
+            ep:SetSize(430, 168)
+            ep:SetPoint("CENTER")
+            ep:SetMovable(true)
+            ep:EnableMouse(true)
+            ep:RegisterForDrag("LeftButton")
+            ep:SetScript("OnDragStart", ep.StartMoving)
+            ep:SetScript("OnDragStop", ep.StopMovingOrSizing)
+            ep:SetFrameStrata("FULLSCREEN_DIALOG")
+            StyleWindowFrame(ep)
+            tinsert(UISpecialFrames, "ForeverInvestExportPopup")
+
+            ep.title = ep:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+            ep.title:SetPoint("TOPLEFT", ep, "TOPLEFT", 16, -14)
+            ep.title:SetText("|cffffd100Export Auctionator Shopping List|r")
+
+            local epClose = CreateFrame("Button", nil, ep, "UIPanelCloseButton")
+            epClose:SetPoint("TOPRIGHT", ep, "TOPRIGHT", -4, -4)
+
+            ep.sub = ep:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+            ep.sub:SetPoint("TOPLEFT", ep.title, "BOTTOMLEFT", 0, -4)
+            ep.sub:SetText("Press Ctrl+C to copy, then paste into Auctionator > Shopping > Import:")
+
+            ep.box = CreateStyledEditBox(ep, 396, 26, "")
+            ep.box:SetPoint("TOPLEFT", ep.sub, "BOTTOMLEFT", 0, -10)
+            ep.box:SetScript("OnEscapePressed", function() ep:Hide() end)
+
+            ep.scanNowBtn = CreateStyledButton(ep, 126, 24, "Scan Mats (AH)")
+            ep.scanNowBtn:SetPoint("BOTTOMLEFT", ep, "BOTTOMLEFT", 16, 14)
+            ep.scanNowBtn.label:SetTextColor(0.24, 0.90, 0.56)
+            AttachTooltip(ep.scanNowBtn, "Scan Mats Now", "Immediately searches just these crafting mats via Auctionator (requires AH open).")
+            ep.scanNowBtn:SetScript("OnClick", function()
+                if not ep.rawNames or #ep.rawNames == 0 then return end
+                if not ns.IsAuctionHouseOpen() then
+                    print("|cfff05c5c[ForeverInvest]|r Open the Auction House first to scan mats.")
+                    return
+                end
+                local ms = Auctionator and Auctionator.API and Auctionator.API.v1
+                    and (Auctionator.API.v1.MultiSearchExact or Auctionator.API.v1.MultiSearch)
+                if type(ms) == "function" then
+                    pcall(ms, "ForeverInvest", ep.rawNames)
+                    print(string.format("|cff4fd1c5[ForeverInvest]|r Scanning %d crafting mat(s) via Auctionator...", #ep.rawNames))
+                end
+            end)
+
+            local epDone = CreateStyledButton(ep, 74, 24, "Close")
+            epDone:SetPoint("BOTTOMRIGHT", ep, "BOTTOMRIGHT", -16, 14)
+            epDone:SetScript("OnClick", function() ep:Hide() end)
+
+            exportPopup = ep
+        end
+
+        exportPopup.rawNames = rawNames
+        exportPopup.box:SetText(exportStr or "")
+        exportPopup:Show()
+        exportPopup.box:SetFocus()
+        if exportPopup.box.HighlightText then
+            exportPopup.box:HighlightText()
+        end
+    end
+
+    local importBtn = CreateStyledButton(p, 122, 22, "Import Profession")
     importBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -40)
     importBtn.label:SetTextColor(1.0, 0.82, 0.30)
     AttachTooltip(importBtn, "Import from Profession", "Auto-fills reagents and craft yield from your currently open Profession / TradeSkill window.")
@@ -2138,11 +2217,25 @@ local function BuildRecipePopup()
         end
     end)
 
-    local yieldLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    yieldLbl:SetPoint("LEFT", importBtn, "RIGHT", 16, 0)
-    yieldLbl:SetText("Craft Yield:")
+    local exportBtn = CreateStyledButton(p, 134, 22, "Export Shopping List")
+    exportBtn:SetPoint("LEFT", importBtn, "RIGHT", 6, 0)
+    exportBtn.label:SetTextColor(0.43, 0.80, 1.0)
+    AttachTooltip(exportBtn, "Export Auctionator Shopping List", "Generates a ready-to-paste Auctionator Shopping List import string for all crafting mats of this item.")
+    exportBtn:SetScript("OnClick", function()
+        if not recipeTargetItemID then return end
+        local exportStr, listNameOrErr, rawNames = ns.ExportWatchlistShoppingList(recipeTargetItemID)
+        if exportStr then
+            ShowExportShoppingListPopup(exportStr, listNameOrErr, rawNames)
+        else
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(listNameOrErr))
+        end
+    end)
 
-    p.yieldBox = CreateStyledEditBox(p, 44, 22, "1")
+    local yieldLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    yieldLbl:SetPoint("LEFT", exportBtn, "RIGHT", 10, 0)
+    yieldLbl:SetText("Yield:")
+
+    p.yieldBox = CreateStyledEditBox(p, 38, 22, "1")
     p.yieldBox:SetPoint("LEFT", yieldLbl, "RIGHT", 6, 0)
     p.yieldBox:SetScript("OnEnterPressed", function(self)
         if recipeTargetItemID then
