@@ -643,6 +643,19 @@ function ns.RecordFilteredAHPrice(itemID, listings, now)
         AppendHistoryPoint(w.history, filtered, localNow)
         changed = true
     end
+    for _, watch in pairs(profile.watchlist) do
+        if watch.trackMats and watch.mats then
+            for _, mat in ipairs(watch.mats) do
+                if mat.itemID == itemID then
+                    if ns.RecordWatchlistCraftSnapshot then
+                        ns.RecordWatchlistCraftSnapshot(watch, localNow)
+                    end
+                    changed = true
+                    break
+                end
+            end
+        end
+    end
     if changed then
         ns.RecordPortfolioSnapshot(localNow)
         ns.NotifyDataChanged()
