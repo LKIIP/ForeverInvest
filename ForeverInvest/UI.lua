@@ -140,18 +140,25 @@ local function RefreshUI()
     local profile = ns.GetProfile()
 
     -- 1. Header summary
-    local totalWealth, totalCostBasis, totalProfit, roiPct, _, totalListingFees, _, _, _, unrealizedProfit, realizedProfit = ns.GetPortfolioTotals()
+    local totalWealth, totalCostBasis, totalProfit, roiPct, _, totalListingFees, _, openValue, openCost, unrealizedProfit, realizedProfit, realizedCash = ns.GetPortfolioTotals()
     local unColor = unrealizedProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
     local reColor = realizedProfit >= 0 and "|cff3ddc84" or "|cfff05c5c"
     mainFrame.summaryText:SetText(string.format(
-        "Wealth: %s   |cff667085|||r   Unrealized: %s%s|r   |cff667085|||r   Realized: %s%s|r   |cff667085|||r   Total ROI: %+.1f%%",
-        ns.FormatMoney(totalWealth),
+        "Active Holdings: %s   |cff667085|||r   Unrealized: %s%s|r   |cff667085|||r   Realized: %s%s|r   |cff667085|||r   Total ROI: %+.1f%%",
+        ns.FormatMoney(openValue),
         unColor,
         ns.FormatMoney(unrealizedProfit, true),
         reColor,
         ns.FormatMoney(realizedProfit, true),
         roiPct
     ))
+    mainFrame.summaryMetrics = {
+        openValue = openValue,
+        openCost = openCost,
+        realizedCash = realizedCash,
+        totalWealth = totalWealth,
+        totalCostBasis = totalCostBasis,
+    }
 
     if ns.IsAuctionatorAvailable() then
         mainFrame.statusDot:SetTexture("Interface\\COMMON\\Indicator-Green")
@@ -1181,7 +1188,21 @@ local function BuildMainFrame()
     summaryBar:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -44)
     summaryBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -44)
     summaryBar:SetHeight(30)
+    summaryBar:EnableMouse(true)
     StyleInsetFrame(summaryBar)
+    summaryBar:SetScript("OnEnter", function(self)
+        local m = f.summaryMetrics
+        if not m then return end
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine("Portfolio Summary", 1.0, 0.82, 0.0)
+        GameTooltip:AddDoubleLine("Active Holdings (Market):", ns.FormatMoney(m.openValue or 0), 0.75, 0.8, 0.88, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Active Cost Basis:", ns.FormatMoney(m.openCost or 0), 0.75, 0.8, 0.88, 0.85, 0.88, 0.92)
+        GameTooltip:AddDoubleLine("Realized Cash (Sold):", ns.FormatMoney(m.realizedCash or 0), 0.75, 0.8, 0.88, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Total Wealth (Active + Cash):", ns.FormatMoney(m.totalWealth or 0), 0.75, 0.8, 0.88, 0.25, 0.90, 0.55)
+        GameTooltip:Show()
+    end)
+    summaryBar:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     f.summaryText = summaryBar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     f.summaryText:SetPoint("LEFT", summaryBar, "LEFT", 12, 0)
