@@ -496,6 +496,105 @@ local function HookMailbox()
     end
 end
 
+--------------------------------------------------------------------------------
+-- Live AH Listing Listener (Dynamic Undercut / Bait Filter)
+-- Listens passively to AH search results for tracked items only (zero extra queries).
+--------------------------------------------------------------------------------
+
+local function InspectClassicAHListings()
+    if not ns.IsUndercutFilterEnabled or not ns.IsUndercutFilterEnabled() then
+        return
+    end
+    if type(GetNumAuctionItems) ~= "function" or type(GetAuctionItemInfo) ~= "function" then
+        return
+    end
+    local batch = GetNumAuctionItems("list") or 0
+    -- Skip giant getAll dumps (>2500 rows in one frame) to guarantee zero stutter
+    if batch <= 0 or batch > 2500 then
+        return
+    end
+
+    local byItem = nil
+    for i = 1, batch do
+        local _, _, count, _, _, _, _, _, _, buyoutPrice, _, _, _, _, _, _, itemID = GetAuctionItemInfo("list", i)
+        if not itemID and type(GetAuctionItemLink) == "function" then
+            local link = GetAuctionItemLink("list", i)
+            itemID = link and ns.ExtractItemID(link) or nil
+        end
+        if itemID and buyoutPrice and buyoutPrice > 0 and ns.IsAnyTrackedItem(itemID) then
+            local qty = math.max(1, tonumber(count) or 1)
+            local unitPrice = math.floor((buyoutPrice / qty) + 0.5)
+            byItem = byItem or {}
+            byItem[itemID] = byItem[itemID] or {}
+            table.insert(byItem[itemID], { unitPrice = unitPrice, qty = qty })
+        end
+    end
+
+    if byItem then
+        for itemID, listings in pairs(byItem) do
+            ns.RecordFilteredAHPrice(itemID, listings)
+        end
+    end
+end
+
+local function InspectModernCommodityListings(itemID)
+    if not itemID or not ns.IsUndercutFilterEnabled or not ns.IsUndercutFilterEnabled() then
+        return
+    end
+    if not ns.IsAnyTrackedItem(itemID) then
+        return
+    end
+    if not (C_AuctionHouse and type(C_AuctionHouse.GetNumCommoditySearchResults) == "function"
+        and type(C_AuctionHouse.GetCommoditySearchResultInfo) == "function") then
+        return
+    end
+
+    local num = C_AuctionHouse.GetNumCommoditySearchResults(itemID) or 0
+    if num <= 0 then return end
+
+    local listings = {}
+    local cap = math.min(num, 200)
+    for i = 1, cap do
+        local info = C_AuctionHouse.GetCommoditySearchResultInfo(itemID, i)
+        if info and info.unitPrice and info.unitPrice > 0 then
+            table.insert(listings, { unitPrice = info.unitPrice, qty = info.quantity or 1 })
+        end
+    end
+    if #listings > 0 then
+        ns.RecordFilteredAHPrice(itemID, listings)
+    end
+end
+
+local function InspectModernItemListings(itemKey)
+    local itemID = itemKey and itemKey.itemID
+    if not itemID or not ns.IsUndercutFilterEnabled or not ns.IsUndercutFilterEnabled() then
+        return
+    end
+    if not ns.IsAnyTrackedItem(itemID) then
+        return
+    end
+    if not (C_AuctionHouse and type(C_AuctionHouse.GetNumItemSearchResults) == "function"
+        and type(C_AuctionHouse.GetItemSearchResultInfo) == "function") then
+        return
+    end
+
+    local num = C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0
+    if num <= 0 then return end
+
+    local listings = {}
+    local cap = math.min(num, 200)
+    for i = 1, cap do
+        local info = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
+        if info and info.buyoutAmount and info.buyoutAmount > 0 then
+            local qty = math.max(1, tonumber(info.quantity) or 1)
+            table.insert(listings, { unitPrice = math.floor(info.buyoutAmount / qty + 0.5), qty = qty })
+        end
+    end
+    if #listings > 0 then
+        ns.RecordFilteredAHPrice(itemID, listings)
+    end
+end
+
 function ns.InitTracker()
     HookClassicAH()
     HookModernAH()
@@ -506,7 +605,10 @@ function ns.InitTracker()
     eventFrame:RegisterEvent("MAIL_SHOW")
     eventFrame:RegisterEvent("MAIL_INBOX_UPDATE")
     eventFrame:RegisterEvent("MAIL_CLOSED")
-    eventFrame:SetScript("OnEvent", function(_, event)
+    pcall(eventFrame.RegisterEvent, eventFrame, "AUCTION_ITEM_LIST_UPDATE")
+    pcall(eventFrame.RegisterEvent, eventFrame, "COMMODITY_SEARCH_RESULTS_UPDATED")
+    pcall(eventFrame.RegisterEvent, eventFrame, "ITEM_SEARCH_RESULTS_UPDATED")
+    eventFrame:SetScript("OnEvent", function(_, event, arg1)
         if event == "AUCTION_HOUSE_CLOSED" then
             FlushSessionPurchases()
         elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
@@ -514,6 +616,12 @@ function ns.InitTracker()
         elseif event == "MAIL_CLOSED" then
             processedMailKeys = {}
             inboxCache = {}
+        elseif event == "AUCTION_ITEM_LIST_UPDATE" then
+            InspectClassicAHListings()
+        elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+            InspectModernCommodityListings(arg1)
+        elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
+            InspectModernItemListings(arg1)
         end
     end)
 end

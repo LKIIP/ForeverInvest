@@ -492,7 +492,170 @@ function ns.IsAuctionatorAvailable()
         and type(Auctionator.API.v1.GetAuctionPriceByItemID) == "function"
 end
 
+local AppendHistoryPoint -- forward declaration
+
+function ns.IsUndercutFilterEnabled()
+    return ForeverInvestDB
+        and ForeverInvestDB.settings
+        and ForeverInvestDB.settings.filterUndercuts ~= false
+end
+
+--- Dynamic, volume-proportional undercut/bait filter for live AH listings.
+--- `listings`: array of { unitPrice = copper, qty = count } (need not be pre-sorted).
+--- High-volume items (totalQty >= 20): skips the cheapest 5% of listed volume (up to 200 units)
+---   so tiny undercut walls on Silk Cloth / commodities don't distort market price.
+--- Low-volume items (totalQty < 20): skips a single tiny bait listing only if it is >15% below
+---   the 2nd-cheapest listing (normal competitive undercuts stay intact).
+--- Returns: filteredPrice, rawMinPrice, totalQty, skippedQty
+function ns.ComputeFilteredMarketPrice(listings)
+    if type(listings) ~= "table" or #listings == 0 then
+        return nil, nil, 0, 0
+    end
+
+    local valid = {}
+    local totalQty = 0
+    for _, l in ipairs(listings) do
+        local p = tonumber(l.unitPrice)
+        local q = math.max(1, math.floor(tonumber(l.qty) or 1))
+        if p and p > 0 then
+            table.insert(valid, { unitPrice = math.floor(p + 0.5), qty = q })
+            totalQty = totalQty + q
+        end
+    end
+
+    if #valid == 0 then
+        return nil, nil, 0, 0
+    end
+
+    table.sort(valid, function(a, b)
+        return a.unitPrice < b.unitPrice
+    end)
+
+    local rawMin = valid[1].unitPrice
+    if #valid == 1 then
+        return rawMin, rawMin, totalQty, 0
+    end
+
+    -- High-volume dynamic path: skip cheapest 5% of total listed volume (capped at 200 units)
+    if totalQty >= 20 then
+        local skipFloor = math.min(200, math.max(1, math.floor(totalQty * 0.05)))
+        local cumQty = 0
+        for _, l in ipairs(valid) do
+            cumQty = cumQty + l.qty
+            if cumQty > skipFloor then
+                return l.unitPrice, rawMin, totalQty, math.max(0, cumQty - l.qty)
+            end
+        end
+        return valid[#valid].unitPrice, rawMin, totalQty, totalQty
+    end
+
+    -- Low-volume dynamic path: only skip a tiny bait listing if >15% below the 2nd listing
+    local maxBaitQty = math.max(1, math.floor(totalQty * 0.15))
+    if valid[1].qty <= maxBaitQty and valid[1].unitPrice < (valid[2].unitPrice * 0.85) then
+        return valid[2].unitPrice, rawMin, totalQty, valid[1].qty
+    end
+
+    return rawMin, rawMin, totalQty, 0
+end
+
+--- Returns true if `itemID` is currently tracked as an active investment, watchlist item, or enabled watchlist mat.
+function ns.IsAnyTrackedItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or not ForeverInvestDB or not ForeverInvestDB.profiles then
+        return false
+    end
+    local profile = ns.GetProfile()
+    if profile.watchlist[itemID] then
+        return true
+    end
+    for _, inv in pairs(profile.investments) do
+        if inv.itemID == itemID then
+            return true
+        end
+    end
+    for _, w in pairs(profile.watchlist) do
+        if w.trackMats and w.mats then
+            for _, mat in ipairs(w.mats) do
+                if mat.itemID == itemID then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+--- Returns the cached undercut-filtered AH price for `itemID` if enabled and still fresh vs last Auctionator scan.
+function ns.GetFilteredAHPrice(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or not ns.IsUndercutFilterEnabled() or not ForeverInvestDB or not ForeverInvestDB.profiles then
+        return nil
+    end
+    local profile = ns.GetProfile()
+    local entry = profile.filteredPrices and profile.filteredPrices[itemID]
+    if not entry or not entry.price or entry.price <= 0 then
+        return nil
+    end
+    local lastScan = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    -- Consider valid if captured during or after the latest scan (within 5-min tolerance for async DB update)
+    if (entry.t or 0) >= (lastScan - 300) then
+        return entry.price, entry
+    end
+    return nil
+end
+
+--- Records a live undercut-filtered AH price from raw AH listings for a tracked item and updates its history.
+function ns.RecordFilteredAHPrice(itemID, listings, now)
+    itemID = tonumber(itemID)
+    if not itemID or not ns.IsAnyTrackedItem(itemID) then
+        return false
+    end
+    local filtered, rawMin, totalQty, skippedQty = ns.ComputeFilteredMarketPrice(listings)
+    if not filtered or filtered <= 0 then
+        return false
+    end
+
+    now = now or ((GetServerTime and GetServerTime()) or time())
+    local profile = ns.GetProfile()
+    profile.filteredPrices = profile.filteredPrices or {}
+    profile.filteredPrices[itemID] = {
+        price = filtered,
+        rawMin = rawMin,
+        totalQty = totalQty,
+        skippedQty = skippedQty,
+        t = now,
+    }
+
+    if not ns.IsUndercutFilterEnabled() then
+        return true, filtered, rawMin
+    end
+
+    local localNow = time()
+    local changed = false
+    for _, inv in pairs(profile.investments) do
+        if inv.itemID == itemID then
+            AppendHistoryPoint(inv.history, filtered, localNow)
+            changed = true
+        end
+    end
+    local w = profile.watchlist[itemID]
+    if w then
+        AppendHistoryPoint(w.history, filtered, localNow)
+        changed = true
+    end
+    if changed then
+        ns.RecordPortfolioSnapshot(localNow)
+        ns.NotifyDataChanged()
+    end
+    return true, filtered, rawMin
+end
+
 function ns.GetAuctionatorPrice(itemID, itemLink)
+    local filtered = itemID and ns.GetFilteredAHPrice(itemID) or nil
+    if filtered and filtered > 0 then
+        return filtered
+    end
+
     if not ns.IsAuctionatorAvailable() then
         return nil
     end
@@ -733,6 +896,7 @@ function ns.GetProfile()
     p.watchlist = p.watchlist or {}
     p.soldHistory = p.soldHistory or {}
     p.dailyRealized = p.dailyRealized or {}
+    p.filteredPrices = p.filteredPrices or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
     p.realizedCost = p.realizedCost or 0
@@ -798,7 +962,7 @@ function ns.RegisterDataCallback(cb)
     table.insert(ns.callbacks, cb)
 end
 
-local function AppendHistoryPoint(history, price, now)
+AppendHistoryPoint = function(history, price, now)
     if not price or price <= 0 then
         return
     end
