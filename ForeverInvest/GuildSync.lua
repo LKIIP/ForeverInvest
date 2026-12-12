@@ -216,10 +216,18 @@ function ns.RequestGuildSync()
             table.insert(itemIDs, tostring(id))
         end
     end
-    for itemID in pairs(profile.watchlist) do
+    for itemID, w in pairs(profile.watchlist) do
         if itemID and not seenIDs[itemID] then
             seenIDs[itemID] = true
             table.insert(itemIDs, tostring(itemID))
+        end
+        if w and w.trackMats and w.mats then
+            for _, mat in ipairs(w.mats) do
+                if mat.itemID and not seenIDs[mat.itemID] then
+                    seenIDs[mat.itemID] = true
+                    table.insert(itemIDs, tostring(mat.itemID))
+                end
+            end
         end
     end
     if #itemIDs == 0 then

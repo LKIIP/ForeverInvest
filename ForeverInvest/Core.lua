@@ -492,7 +492,183 @@ function ns.IsAuctionatorAvailable()
         and type(Auctionator.API.v1.GetAuctionPriceByItemID) == "function"
 end
 
+local AppendHistoryPoint -- forward declaration
+
+function ns.IsUndercutFilterEnabled()
+    return ForeverInvestDB
+        and ForeverInvestDB.settings
+        and ForeverInvestDB.settings.filterUndercuts ~= false
+end
+
+--- Dynamic, volume-proportional undercut/bait filter for live AH listings.
+--- `listings`: array of { unitPrice = copper, qty = count } (need not be pre-sorted).
+--- High-volume items (totalQty >= 20): skips the cheapest 5% of listed volume (up to 200 units)
+---   so tiny undercut walls on Silk Cloth / commodities don't distort market price.
+--- Low-volume items (totalQty < 20): skips a single tiny bait listing only if it is >15% below
+---   the 2nd-cheapest listing (normal competitive undercuts stay intact).
+--- Returns: filteredPrice, rawMinPrice, totalQty, skippedQty
+function ns.ComputeFilteredMarketPrice(listings)
+    if type(listings) ~= "table" or #listings == 0 then
+        return nil, nil, 0, 0
+    end
+
+    local valid = {}
+    local totalQty = 0
+    for _, l in ipairs(listings) do
+        local p = tonumber(l.unitPrice)
+        local q = math.max(1, math.floor(tonumber(l.qty) or 1))
+        if p and p > 0 then
+            table.insert(valid, { unitPrice = math.floor(p + 0.5), qty = q })
+            totalQty = totalQty + q
+        end
+    end
+
+    if #valid == 0 then
+        return nil, nil, 0, 0
+    end
+
+    table.sort(valid, function(a, b)
+        return a.unitPrice < b.unitPrice
+    end)
+
+    local rawMin = valid[1].unitPrice
+    if #valid == 1 then
+        return rawMin, rawMin, totalQty, 0
+    end
+
+    -- High-volume dynamic path: skip cheapest 5% of total listed volume (capped at 200 units)
+    if totalQty >= 20 then
+        local skipFloor = math.min(200, math.max(1, math.floor(totalQty * 0.05)))
+        local cumQty = 0
+        for _, l in ipairs(valid) do
+            cumQty = cumQty + l.qty
+            if cumQty > skipFloor then
+                return l.unitPrice, rawMin, totalQty, math.max(0, cumQty - l.qty)
+            end
+        end
+        return valid[#valid].unitPrice, rawMin, totalQty, totalQty
+    end
+
+    -- Low-volume dynamic path: only skip a tiny bait listing if >15% below the 2nd listing
+    local maxBaitQty = math.max(1, math.floor(totalQty * 0.15))
+    if valid[1].qty <= maxBaitQty and valid[1].unitPrice < (valid[2].unitPrice * 0.85) then
+        return valid[2].unitPrice, rawMin, totalQty, valid[1].qty
+    end
+
+    return rawMin, rawMin, totalQty, 0
+end
+
+--- Returns true if `itemID` is currently tracked as an active investment, watchlist item, or enabled watchlist mat.
+function ns.IsAnyTrackedItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or not ForeverInvestDB or not ForeverInvestDB.profiles then
+        return false
+    end
+    local profile = ns.GetProfile()
+    if profile.watchlist[itemID] then
+        return true
+    end
+    for _, inv in pairs(profile.investments) do
+        if inv.itemID == itemID then
+            return true
+        end
+    end
+    for _, w in pairs(profile.watchlist) do
+        if w.trackMats and w.mats then
+            for _, mat in ipairs(w.mats) do
+                if mat.itemID == itemID then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+--- Returns the cached undercut-filtered AH price for `itemID` if enabled and still fresh vs last Auctionator scan.
+function ns.GetFilteredAHPrice(itemID)
+    itemID = tonumber(itemID)
+    if not itemID or not ns.IsUndercutFilterEnabled() or not ForeverInvestDB or not ForeverInvestDB.profiles then
+        return nil
+    end
+    local profile = ns.GetProfile()
+    local entry = profile.filteredPrices and profile.filteredPrices[itemID]
+    if not entry or not entry.price or entry.price <= 0 then
+        return nil
+    end
+    local lastScan = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    -- Consider valid if captured during or after the latest scan (within 5-min tolerance for async DB update)
+    if (entry.t or 0) >= (lastScan - 300) then
+        return entry.price, entry
+    end
+    return nil
+end
+
+--- Records a live undercut-filtered AH price from raw AH listings for a tracked item and updates its history.
+function ns.RecordFilteredAHPrice(itemID, listings, now)
+    itemID = tonumber(itemID)
+    if not itemID or not ns.IsAnyTrackedItem(itemID) then
+        return false
+    end
+    local filtered, rawMin, totalQty, skippedQty = ns.ComputeFilteredMarketPrice(listings)
+    if not filtered or filtered <= 0 then
+        return false
+    end
+
+    now = now or ((GetServerTime and GetServerTime()) or time())
+    local profile = ns.GetProfile()
+    profile.filteredPrices = profile.filteredPrices or {}
+    profile.filteredPrices[itemID] = {
+        price = filtered,
+        rawMin = rawMin,
+        totalQty = totalQty,
+        skippedQty = skippedQty,
+        t = now,
+    }
+
+    if not ns.IsUndercutFilterEnabled() then
+        return true, filtered, rawMin
+    end
+
+    local localNow = time()
+    local changed = false
+    for _, inv in pairs(profile.investments) do
+        if inv.itemID == itemID then
+            AppendHistoryPoint(inv.history, filtered, localNow)
+            changed = true
+        end
+    end
+    local w = profile.watchlist[itemID]
+    if w then
+        AppendHistoryPoint(w.history, filtered, localNow)
+        changed = true
+    end
+    for _, watch in pairs(profile.watchlist) do
+        if watch.trackMats and watch.mats then
+            for _, mat in ipairs(watch.mats) do
+                if mat.itemID == itemID then
+                    if ns.RecordWatchlistCraftSnapshot then
+                        ns.RecordWatchlistCraftSnapshot(watch, localNow)
+                    end
+                    changed = true
+                    break
+                end
+            end
+        end
+    end
+    if changed then
+        ns.RecordPortfolioSnapshot(localNow)
+        ns.NotifyDataChanged()
+    end
+    return true, filtered, rawMin
+end
+
 function ns.GetAuctionatorPrice(itemID, itemLink)
+    local filtered = itemID and ns.GetFilteredAHPrice(itemID) or nil
+    if filtered and filtered > 0 then
+        return filtered
+    end
+
     if not ns.IsAuctionatorAvailable() then
         return nil
     end
@@ -606,6 +782,13 @@ function ns.ScanTrackedItems(scope)
     if normScope == "all" or normScope == "watchlist" then
         for itemID, w in pairs(profile.watchlist) do
             CollectScanName(itemID, w)
+            if w.trackMats and w.mats then
+                for _, mat in ipairs(w.mats) do
+                    if mat.itemID then
+                        CollectScanName(mat.itemID, mat)
+                    end
+                end
+            end
         end
     end
 
@@ -733,6 +916,7 @@ function ns.GetProfile()
     p.watchlist = p.watchlist or {}
     p.soldHistory = p.soldHistory or {}
     p.dailyRealized = p.dailyRealized or {}
+    p.filteredPrices = p.filteredPrices or {}
     p.portfolioHistory = p.portfolioHistory or {}
     p.realizedCash = p.realizedCash or 0
     p.realizedCost = p.realizedCost or 0
@@ -798,7 +982,7 @@ function ns.RegisterDataCallback(cb)
     table.insert(ns.callbacks, cb)
 end
 
-local function AppendHistoryPoint(history, price, now)
+AppendHistoryPoint = function(history, price, now)
     if not price or price <= 0 then
         return
     end
@@ -1820,7 +2004,422 @@ function ns.GetWatchlistPrice(w)
     return currentUnit
 end
 
---- Applies a guild-synced price snapshot across ALL open lots AND watchlist entries of `itemID`.
+--- Resolves the freshest unit price for a crafting material entry.
+local function GetMatUnitPrice(mat)
+    if not mat or not mat.itemID then return nil end
+    local localScanTime = (ForeverInvestDB and ForeverInvestDB.lastScanTime) or 0
+    local price = ns.GetAuctionatorPrice(mat.itemID, mat.link)
+    if mat.guildPrice and mat.guildPrice > 0 and (mat.guildPriceTime or 0) > localScanTime then
+        price = mat.guildPrice
+    end
+    return price
+end
+
+--- Computes current crafting cost for a Watchlist item with `trackMats` enabled.
+--- Returns: craftUnitCost (copper or nil), totalMatCost, missingCount, breakdown[]
+function ns.GetWatchlistCraftCost(w)
+    if not w or not w.mats or #w.mats == 0 then
+        return nil, 0, 0, {}
+    end
+    local total = 0
+    local missing = 0
+    local breakdown = {}
+    for _, mat in ipairs(w.mats) do
+        local qty = math.max(1, math.floor(tonumber(mat.qty) or 1))
+        local unit = GetMatUnitPrice(mat)
+        local lineCost = (unit and unit > 0) and math.floor(unit * qty + 0.5) or nil
+        if lineCost then
+            total = total + lineCost
+        else
+            missing = missing + 1
+        end
+        table.insert(breakdown, {
+            itemID = mat.itemID,
+            name = mat.name or ("Item #" .. tostring(mat.itemID)),
+            link = mat.link,
+            icon = mat.icon or 134400,
+            qty = qty,
+            unitPrice = unit,
+            lineCost = lineCost,
+        })
+    end
+    if total <= 0 then
+        return nil, 0, missing, breakdown
+    end
+    local yieldQty = math.max(1, math.floor(tonumber(w.craftYield) or 1))
+    local craftUnitCost = math.floor((total / yieldQty) + 0.5)
+    return craftUnitCost, total, missing, breakdown
+end
+
+--- Records a craft-cost history point on a Watchlist item if it has valid mat prices.
+function ns.RecordWatchlistCraftSnapshot(w, now)
+    if not w or not w.trackMats or not w.mats or #w.mats == 0 then
+        return false
+    end
+    local craftUnit = ns.GetWatchlistCraftCost(w)
+    if craftUnit and craftUnit > 0 then
+        w.craftHistory = w.craftHistory or {}
+        AppendHistoryPoint(w.craftHistory, craftUnit, now or time())
+        return true
+    end
+    return false
+end
+
+--- Looks up a crafting recipe for `itemID`.
+--- Priority 1: Account-wide learned `ForeverInvestDB.recipeCache` (captures WoW Forever custom/patched recipes).
+--- Priority 2: Built-in WoW Forever 1.60.1 table (`ns.BuiltinRecipes`).
+function ns.GetRecipeForItem(itemID)
+    itemID = tonumber(itemID)
+    if not itemID then return nil end
+
+    local cached = ForeverInvestDB and ForeverInvestDB.recipeCache and ForeverInvestDB.recipeCache[itemID]
+    if cached and cached.r and #cached.r > 0 then
+        local mats = {}
+        for _, pair in ipairs(cached.r) do
+            table.insert(mats, { itemID = pair[1], qty = pair[2] or 1 })
+        end
+        return { yield = math.max(1, tonumber(cached.y) or 1), mats = mats, source = "cache" }
+    end
+
+    local builtin = ns.BuiltinRecipes and ns.BuiltinRecipes[itemID]
+    if builtin and builtin[2] and #builtin[2] > 0 then
+        local mats = {}
+        for _, pair in ipairs(builtin[2]) do
+            table.insert(mats, { itemID = pair[1], qty = pair[2] or 1 })
+        end
+        return { yield = math.max(1, tonumber(builtin[1]) or 1), mats = mats, source = "builtin" }
+    end
+
+    return nil
+end
+
+--- Returns true if `itemID` is a known craftable item (in account cache or built-in Forever 1.60.1 table).
+function ns.HasRecipeForItem(itemID)
+    return ns.GetRecipeForItem(itemID) ~= nil
+end
+
+--- Passively caches all recipes from the currently open Profession window into account-wide `ForeverInvestDB.recipeCache`.
+function ns.CacheOpenTradeSkillRecipes()
+    if not ForeverInvestDB then return 0 end
+    ForeverInvestDB.recipeCache = ForeverInvestDB.recipeCache or {}
+    local learned = 0
+
+    if type(GetNumTradeSkills) == "function" and type(GetTradeSkillItemLink) == "function" then
+        local numSkills = GetNumTradeSkills() or 0
+        for i = 1, numSkills do
+            local itemLink = GetTradeSkillItemLink(i)
+            local outID = itemLink and ns.ExtractItemID(itemLink) or nil
+            if outID then
+                local numReagents = (type(GetTradeSkillNumReagents) == "function" and GetTradeSkillNumReagents(i)) or 0
+                if numReagents > 0 then
+                    local reagents = {}
+                    for r = 1, numReagents do
+                        local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(i, r) or nil
+                        local rID = rLink and ns.ExtractItemID(rLink) or nil
+                        local _, _, rCount = nil, nil, 1
+                        if type(GetTradeSkillReagentInfo) == "function" then
+                            _, _, rCount = GetTradeSkillReagentInfo(i, r)
+                        end
+                        if rID then
+                            table.insert(reagents, { rID, math.max(1, math.floor(tonumber(rCount) or 1)) })
+                        end
+                    end
+                    if #reagents > 0 then
+                        local yieldQty = 1
+                        if type(GetTradeSkillNumMade) == "function" then
+                            local minM, maxM = GetTradeSkillNumMade(i)
+                            if minM and minM > 0 then
+                                yieldQty = math.max(1, math.floor(((minM + (maxM or minM)) / 2) + 0.5))
+                            end
+                        end
+                        ForeverInvestDB.recipeCache[outID] = { y = yieldQty, r = reagents }
+                        learned = learned + 1
+                    end
+                end
+            end
+        end
+    elseif C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function"
+        and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
+        local recipeIDs = C_TradeSkillUI.GetAllRecipeIDs() or {}
+        for _, recipeID in ipairs(recipeIDs) do
+            local schematic = C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+            if schematic and schematic.outputItemID and schematic.reagentSlotSchematics then
+                local reagents = {}
+                for _, slot in ipairs(schematic.reagentSlotSchematics) do
+                    if slot.required ~= false and slot.reagents and slot.reagents[1] and slot.reagents[1].itemID then
+                        table.insert(reagents, { slot.reagents[1].itemID, math.max(1, math.floor(tonumber(slot.quantityRequired) or 1)) })
+                    end
+                end
+                if #reagents > 0 then
+                    local yieldQty = 1
+                    if schematic.quantityMin and schematic.quantityMin > 0 then
+                        yieldQty = math.max(1, math.floor(((schematic.quantityMin + (schematic.quantityMax or schematic.quantityMin)) / 2) + 0.5))
+                    end
+                    ForeverInvestDB.recipeCache[schematic.outputItemID] = { y = yieldQty, r = reagents }
+                    learned = learned + 1
+                end
+            end
+        end
+    end
+
+    return learned
+end
+
+--- Builds an Auctionator Shopping List import string for a Watchlist item's crafting mats.
+--- Format: `ListName^"Mat 1"^"Mat 2"^...`
+function ns.ExportWatchlistShoppingList(watchItemID)
+    watchItemID = tonumber(watchItemID)
+    local profile = ns.GetProfile()
+    local w = watchItemID and profile.watchlist[watchItemID]
+    if not w or not w.mats or #w.mats == 0 then
+        return nil, "No crafting mats configured for this item."
+    end
+
+    local listName = (w.name or ("Item #" .. tostring(w.itemID))) .. " Mats"
+    local terms = {}
+    local rawNames = {}
+    local seen = {}
+    for _, mat in ipairs(w.mats) do
+        local name = mat.name
+        if (not name or name:match("^Item #")) and mat.itemID then
+            local fetched = ns.GetItemInfoSafe(mat.itemID)
+            if fetched and not fetched:match("^Item #") then
+                name = fetched
+                mat.name = fetched
+            end
+        end
+        if name and not name:match("^Item #") and not seen[name] then
+            seen[name] = true
+            table.insert(rawNames, name)
+            table.insert(terms, '"' .. name .. '"')
+        end
+    end
+
+    if #terms == 0 then
+        return nil, "No resolved material names available yet."
+    end
+
+    local exportStr = listName .. "^" .. table.concat(terms, "^")
+    return exportStr, listName, rawNames
+end
+
+--- Opt-in toggle for tracking crafting materials on a Watchlist item.
+--- Automatically populates reagents from the account cache or built-in Forever 1.60.1 table if empty.
+function ns.SetWatchlistTrackMats(itemID, enabled)
+    itemID = tonumber(itemID)
+    local profile = ns.GetProfile()
+    local w = itemID and profile.watchlist[itemID]
+    if not w then
+        return false
+    end
+    w.trackMats = (enabled == true)
+    w.mats = w.mats or {}
+    w.craftHistory = w.craftHistory or {}
+    w.craftYield = math.max(1, math.floor(tonumber(w.craftYield) or 1))
+    if w.trackMats then
+        if #w.mats == 0 then
+            local rec = ns.GetRecipeForItem(itemID)
+            if rec and rec.mats and #rec.mats > 0 then
+                w.craftYield = rec.yield or 1
+                for _, m in ipairs(rec.mats) do
+                    local mName, mLink, _, mIcon = ns.GetItemInfoSafe(m.itemID)
+                    table.insert(w.mats, {
+                        itemID = m.itemID,
+                        name = mName,
+                        link = mLink,
+                        icon = mIcon,
+                        qty = m.qty or 1,
+                    })
+                end
+            end
+        end
+        ns.RecordWatchlistCraftSnapshot(w, time())
+    end
+    ns.NotifyDataChanged()
+    return true
+end
+
+--- Sets the crafted output yield per recipe craft (default 1).
+function ns.SetWatchlistCraftYield(watchItemID, yieldQty)
+    watchItemID = tonumber(watchItemID)
+    local profile = ns.GetProfile()
+    local w = watchItemID and profile.watchlist[watchItemID]
+    if not w then
+        return false
+    end
+    w.craftYield = math.max(1, math.floor(tonumber(yieldQty) or 1))
+    if w.trackMats then
+        ns.RecordWatchlistCraftSnapshot(w, time())
+    end
+    ns.NotifyDataChanged()
+    return true
+end
+
+--- Adds or updates a crafting material on a Watchlist item.
+function ns.AddWatchlistMat(watchItemID, matItemID, qty, matLink)
+    watchItemID = tonumber(watchItemID)
+    matItemID = tonumber(matItemID)
+    qty = math.max(1, math.floor(tonumber(qty) or 1))
+    if not watchItemID or not matItemID then
+        return false, "Invalid item ID."
+    end
+
+    local profile = ns.GetProfile()
+    local w = profile.watchlist[watchItemID]
+    if not w then
+        return false, "Watchlist item not found."
+    end
+
+    local name, fetchedLink, _, icon = ns.GetItemInfoSafe(matItemID)
+    local resolvedLink = matLink or fetchedLink
+    w.mats = w.mats or {}
+    w.craftHistory = w.craftHistory or {}
+
+    local updated = false
+    for _, mat in ipairs(w.mats) do
+        if mat.itemID == matItemID then
+            mat.qty = qty
+            if name and not name:match("^Item #") then mat.name = name end
+            if resolvedLink then mat.link = resolvedLink end
+            if icon then mat.icon = icon end
+            updated = true
+            break
+        end
+    end
+    if not updated then
+        table.insert(w.mats, {
+            itemID = matItemID,
+            name = name,
+            link = resolvedLink,
+            icon = icon,
+            qty = qty,
+        })
+    end
+
+    w.trackMats = true
+    ns.RecordWatchlistCraftSnapshot(w, time())
+    ns.NotifyDataChanged()
+    return true
+end
+
+--- Removes a crafting material from a Watchlist item.
+function ns.RemoveWatchlistMat(watchItemID, matItemID)
+    watchItemID = tonumber(watchItemID)
+    matItemID = tonumber(matItemID)
+    local profile = ns.GetProfile()
+    local w = watchItemID and profile.watchlist[watchItemID]
+    if not w or not w.mats then
+        return false
+    end
+    for i = #w.mats, 1, -1 do
+        if w.mats[i].itemID == matItemID then
+            table.remove(w.mats, i)
+            if w.trackMats then
+                ns.RecordWatchlistCraftSnapshot(w, time())
+            end
+            ns.NotifyDataChanged()
+            return true
+        end
+    end
+    return false
+end
+
+--- Auto-imports recipe reagents & craft yield from the currently open Profession / TradeSkill window.
+--- Supports both Classic/Forever TradeSkill API and Modern C_TradeSkillUI.
+function ns.ImportRecipeFromTradeSkill(watchItemID)
+    watchItemID = tonumber(watchItemID)
+    local profile = ns.GetProfile()
+    local w = watchItemID and profile.watchlist[watchItemID]
+    if not w then
+        return false, "Watchlist item not found."
+    end
+
+    local importedMats = nil
+    local importedYield = 1
+
+    -- 1. Classic / Forever TradeSkill API
+    if type(GetNumTradeSkills) == "function" and type(GetTradeSkillItemLink) == "function" then
+        local numSkills = GetNumTradeSkills() or 0
+        for i = 1, numSkills do
+            local itemLink = GetTradeSkillItemLink(i)
+            local outID = itemLink and ns.ExtractItemID(itemLink) or nil
+            if outID == watchItemID then
+                local numReagents = (type(GetTradeSkillNumReagents) == "function" and GetTradeSkillNumReagents(i)) or 0
+                if numReagents > 0 then
+                    importedMats = {}
+                    for r = 1, numReagents do
+                        local rLink = type(GetTradeSkillReagentItemLink) == "function" and GetTradeSkillReagentItemLink(i, r) or nil
+                        local rID = rLink and ns.ExtractItemID(rLink) or nil
+                        local rName, rTex, rCount = nil, nil, 1
+                        if type(GetTradeSkillReagentInfo) == "function" then
+                            rName, rTex, rCount = GetTradeSkillReagentInfo(i, r)
+                        end
+                        if rID then
+                            local fetchedName, fetchedLink, _, fetchedIcon = ns.GetItemInfoSafe(rID)
+                            table.insert(importedMats, {
+                                itemID = rID,
+                                name = (fetchedName and not fetchedName:match("^Item #")) and fetchedName or (rName or ("Item #" .. rID)),
+                                link = rLink or fetchedLink,
+                                icon = fetchedIcon or rTex or 134400,
+                                qty = math.max(1, math.floor(tonumber(rCount) or 1)),
+                            })
+                        end
+                    end
+                    if type(GetTradeSkillNumMade) == "function" then
+                        local minMade, maxMade = GetTradeSkillNumMade(i)
+                        if minMade and minMade > 0 then
+                            importedYield = math.max(1, math.floor(((minMade + (maxMade or minMade)) / 2) + 0.5))
+                        end
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    -- 2. Modern C_TradeSkillUI fallback
+    if not importedMats and C_TradeSkillUI and type(C_TradeSkillUI.GetAllRecipeIDs) == "function"
+        and type(C_TradeSkillUI.GetRecipeSchematic) == "function" then
+        local recipeIDs = C_TradeSkillUI.GetAllRecipeIDs() or {}
+        for _, recipeID in ipairs(recipeIDs) do
+            local schematic = C_TradeSkillUI.GetRecipeSchematic(recipeID, false)
+            if schematic and schematic.outputItemID == watchItemID and schematic.reagentSlotSchematics then
+                importedMats = {}
+                for _, slot in ipairs(schematic.reagentSlotSchematics) do
+                    if slot.required ~= false and slot.reagents and slot.reagents[1] and slot.reagents[1].itemID then
+                        local rID = slot.reagents[1].itemID
+                        local fetchedName, fetchedLink, _, fetchedIcon = ns.GetItemInfoSafe(rID)
+                        table.insert(importedMats, {
+                            itemID = rID,
+                            name = fetchedName,
+                            link = fetchedLink,
+                            icon = fetchedIcon or 134400,
+                            qty = math.max(1, math.floor(tonumber(slot.quantityRequired) or 1)),
+                        })
+                    end
+                end
+                if schematic.quantityMin and schematic.quantityMin > 0 then
+                    importedYield = math.max(1, math.floor(((schematic.quantityMin + (schematic.quantityMax or schematic.quantityMin)) / 2) + 0.5))
+                end
+                break
+            end
+        end
+    end
+
+    if not importedMats or #importedMats == 0 then
+        return false, "Recipe not found in open Profession window. Open the matching profession (or add mats manually)."
+    end
+
+    w.mats = importedMats
+    w.craftYield = importedYield
+    w.trackMats = true
+    w.craftHistory = w.craftHistory or {}
+    ns.RecordWatchlistCraftSnapshot(w, time())
+    ns.NotifyDataChanged()
+    return true, #importedMats, importedYield
+end
+
+--- Applies a guild-synced price snapshot across ALL open lots, watchlist items, AND tracked watchlist mats of `itemID`.
 function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
     if not priceCopper or priceCopper <= 0 then
         return false
@@ -1829,9 +2428,6 @@ function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
     local profile = ns.GetProfile()
     local lots = ns.GetLotsByItemID(itemID)
     local watch = profile.watchlist[itemID]
-    if #lots == 0 and not watch then
-        return false
-    end
 
     scanTime = tonumber(scanTime) or time()
     local updatedAny = false
@@ -1853,10 +2449,26 @@ function ns.ApplyExternalPrice(itemID, priceCopper, scanTime)
             updatedAny = true
         end
     end
+    for _, w in pairs(profile.watchlist) do
+        if w.trackMats and w.mats then
+            local matUpdated = false
+            for _, mat in ipairs(w.mats) do
+                if mat.itemID == itemID and (not mat.guildPriceTime or scanTime >= mat.guildPriceTime) then
+                    mat.guildPrice = math.floor(priceCopper + 0.5)
+                    mat.guildPriceTime = scanTime
+                    matUpdated = true
+                    updatedAny = true
+                end
+            end
+            if matUpdated then
+                ns.RecordWatchlistCraftSnapshot(w, scanTime)
+            end
+        end
+    end
     return updatedAny
 end
 
---- Refreshes all tracked lots and watchlist items from Auctionator's latest scan data.
+--- Refreshes all tracked lots, watchlist items, and watchlist crafting mats from Auctionator's latest scan data.
 function ns.RefreshAllPrices()
     local profile = ns.GetProfile()
     local now = time()
@@ -1880,6 +2492,17 @@ function ns.RefreshAllPrices()
     end
     for itemID, w in pairs(profile.watchlist) do
         RefreshEntry(itemID, w)
+        if w.trackMats and w.mats and #w.mats > 0 then
+            for _, mat in ipairs(w.mats) do
+                if mat.itemID then
+                    local mName, mLink, _, mIcon = ns.GetItemInfoSafe(mat.itemID)
+                    if mName and not mName:match("^Item #") then mat.name = mName end
+                    if mLink then mat.link = mLink end
+                    if mIcon then mat.icon = mIcon end
+                end
+            end
+            ns.RecordWatchlistCraftSnapshot(w, now)
+        end
     end
 
     ns.RecordPortfolioSnapshot(now)
@@ -1895,6 +2518,7 @@ local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("ADDON_LOADED")
 initFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 initFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+pcall(initFrame.RegisterEvent, initFrame, "TRADE_SKILL_SHOW")
 
 local auctionatorHooked = false
 
@@ -1947,6 +2571,10 @@ initFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
         end)
         C_Timer.After(3, function()
             ns.WarmItemSearchIndex()
+        end)
+    elseif event == "TRADE_SKILL_SHOW" then
+        C_Timer.After(0.2, function()
+            ns.CacheOpenTradeSkillRecipes()
         end)
     elseif event == "GET_ITEM_INFO_RECEIVED" then
         local itemID = arg1

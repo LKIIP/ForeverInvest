@@ -1,6 +1,13 @@
 ### New Features
-- **Smart Auto Full Scan:** Running `/fi scan` (or scanning from the **Sync** menu) now automatically switches to Auctionator's Full Scan when you have a large number of items queued and Full Scan is ready, saving time on big portfolios and watchlists.
-- **Separate Active & Watchlist Scans:** You can now scan only your Active investments or only your Watchlist using `/fi scan a` and `/fi scan w` (also available directly in the **Sync** dropdown menu).
+- **Watchlist Crafting Mats & Craft Cost Comparison:**
+  - Craftable items on your Watchlist now feature an opt-in **Track Mats** option that automatically loads the item's recipe materials (including on alts without the profession) and plots the **Craft Cost** directly against the **Market Price** on the graph.
+  - Hovering the graph or sidebar shows your live **Craft Margin** (gold and percentage), and enabled materials are automatically included in `/fi scan`, `/fi scan w`, and Guild Sync.
+  - Includes a **Recipe Editor** to view or adjust materials and craft yield, plus an **Export Shopping List** button for Auctionator (and a one-click **Scan Mats** shortcut at the AH).
+- **Professions Window Watch Button:**
+  - Added a **`+ Watch (FI)`** button directly inside the Professions window so you can add any recipe to your Watchlist (with mats tracked) in one click.
+- **Dynamic Undercut Bait Filter:**
+  - Added a **Filter Undercut Baits** option (under the Options cogwheel) that listens to your live AH scans and automatically ignores small undercut/bait listings relative to each item's market volume.
 
 ### Improvements
-- **Improved Item Search & Lookup:** Significantly improved the item lookup logic in the Add Item search bar to prevent freezes while typing, filter out gray trash/quest items, and reliably surface matching items.
+- **Active Holdings Header:**
+  - The top summary bar now leads with your **Active Holdings** market value, with a hover tooltip showing the full breakdown (Active Holdings, Cost Basis, Realized Cash, and Total Wealth).
