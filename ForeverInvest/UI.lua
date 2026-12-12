@@ -2581,6 +2581,116 @@ local function CreateMinimapButton()
 end
 
 --------------------------------------------------------------------------------
+-- TradeSkill / Profession Window "+ Watch (FI)" Button
+--------------------------------------------------------------------------------
+
+local tsWatchBtn = nil
+local tsHookedUpdate = false
+
+local function GetSelectedTradeSkillOutput()
+    if type(GetTradeSkillSelectionIndex) ~= "function" or type(GetTradeSkillItemLink) ~= "function" then
+        return nil, nil
+    end
+    local idx = GetTradeSkillSelectionIndex()
+    if not idx or idx <= 0 then
+        return nil, nil
+    end
+    local link = GetTradeSkillItemLink(idx)
+    local itemID = link and ns.ExtractItemID(link) or nil
+    return itemID, link
+end
+
+local function UpdateTradeSkillWatchButton()
+    if not tsWatchBtn then return end
+    local itemID = GetSelectedTradeSkillOutput()
+    if not itemID then
+        tsWatchBtn:Hide()
+        return
+    end
+
+    local profile = ForeverInvestDB and ForeverInvestDB.profiles and ns.GetProfile()
+    local existing = profile and profile.watchlist and profile.watchlist[itemID]
+    if existing and existing.trackMats then
+        tsWatchBtn:SetText("Watched (FI)")
+        tsWatchBtn.label:SetTextColor(0.24, 0.90, 0.56)
+    else
+        tsWatchBtn:SetText("+ Watch (FI)")
+        tsWatchBtn.label:SetTextColor(1.0, 0.82, 0.30)
+    end
+    tsWatchBtn:Show()
+end
+
+local function EnsureTradeSkillWatchButton()
+    if not TradeSkillFrame then
+        return
+    end
+    if not tsWatchBtn then
+        tsWatchBtn = CreateStyledButton(TradeSkillFrame, 92, 20, "+ Watch (FI)")
+        tsWatchBtn:SetPoint("TOPRIGHT", TradeSkillFrame, "TOPRIGHT", -38, -14)
+        tsWatchBtn:SetFrameLevel(((TradeSkillFrame.GetFrameLevel and TradeSkillFrame:GetFrameLevel()) or 1) + 5)
+        AttachTooltip(
+            tsWatchBtn,
+            "Watch Recipe in ForeverInvest",
+            "Adds this crafted item to your ForeverInvest Watchlist with Track Mats enabled (auto-importing its reagents), or opens it in ForeverInvest if already watched."
+        )
+        tsWatchBtn:SetScript("OnClick", function()
+            local itemID, link = GetSelectedTradeSkillOutput()
+            if not itemID then return end
+
+            local profile = ns.GetProfile()
+            local existing = profile.watchlist[itemID]
+            if existing and existing.trackMats then
+                local f = BuildMainFrame()
+                sidebarMode = "watch"
+                selectedWatchItemID = itemID
+                f:Show()
+                RefreshUI()
+                return
+            end
+
+            local ok = ns.AddWatchlistItem(itemID, link)
+            if ok then
+                local impOk, impCount = ns.ImportRecipeFromTradeSkill(itemID)
+                if not impOk then
+                    ns.SetWatchlistTrackMats(itemID, true)
+                end
+                local name = (profile.watchlist[itemID] and profile.watchlist[itemID].name) or ("Item #" .. itemID)
+                print(string.format(
+                    "|cff4fd1c5[ForeverInvest]|r Watching %s%s.",
+                    link or name,
+                    impOk and string.format(" (+ %d crafting mat(s))", impCount or 0) or " (Track Mats enabled)"
+                ))
+                UpdateTradeSkillWatchButton()
+            end
+        end)
+    end
+
+    if not tsHookedUpdate and type(TradeSkillFrame_Update) == "function" then
+        tsHookedUpdate = true
+        hooksecurefunc("TradeSkillFrame_Update", UpdateTradeSkillWatchButton)
+    end
+
+    UpdateTradeSkillWatchButton()
+end
+
+local function InitTradeSkillWatchButton()
+    local tsFrame = CreateFrame("Frame")
+    pcall(tsFrame.RegisterEvent, tsFrame, "TRADE_SKILL_SHOW")
+    pcall(tsFrame.RegisterEvent, tsFrame, "TRADE_SKILL_UPDATE")
+    tsFrame:RegisterEvent("ADDON_LOADED")
+    tsFrame:SetScript("OnEvent", function(_, event, arg1)
+        if event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" then
+            EnsureTradeSkillWatchButton()
+        elseif event == "ADDON_LOADED" and arg1 == "Blizzard_TradeSkillUI" then
+            EnsureTradeSkillWatchButton()
+        end
+    end)
+    if TradeSkillFrame then
+        EnsureTradeSkillWatchButton()
+    end
+end
+
+--------------------------------------------------------------------------------
 -- Slash Commands & UI Init
 --------------------------------------------------------------------------------
 
@@ -2588,6 +2698,7 @@ function ns.InitUI()
     ns.RegisterDataCallback(RefreshUI)
     CreateMinimapButton()
     InitItemTooltips()
+    InitTradeSkillWatchButton()
 
     SLASH_FOREVERINVEST1 = "/fi"
     SLASH_FOREVERINVEST2 = "/invest"
