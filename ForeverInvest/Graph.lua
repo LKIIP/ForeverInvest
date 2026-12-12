@@ -175,6 +175,7 @@ function ns.CreateGraphWidget(parent)
     graph:SetBackdropBorderColor(0.55, 0.46, 0.28, 0.85)
 
     graph.lines = {}
+    graph.secondaryLines = {}
     graph.areaSlices = {}
     graph.gridLines = {}
     graph.vGridLines = {}
@@ -273,6 +274,15 @@ function ns.CreateGraphWidget(parent)
             graph.lines[index] = line
         end
         return graph.lines[index]
+    end
+
+    local function AcquireSecondaryLine(index)
+        if not graph.secondaryLines[index] then
+            local line = graph:CreateLine(nil, "ARTWORK")
+            line:SetThickness(1.6)
+            graph.secondaryLines[index] = line
+        end
+        return graph.secondaryLines[index]
     end
 
     local function AcquireScanPip(index)
@@ -379,9 +389,11 @@ function ns.CreateGraphWidget(parent)
                 end
                 GameTooltip:AddLine("Scan: " .. date("%Y-%m-%d %H:%M", d.t), 1, 1, 1)
                 GameTooltip:AddDoubleLine("Market:", ns.FormatMoney(d.value), 0.75, 0.8, 0.88, 1, 1, 1)
-                if d.refPrice and d.refPrice > 0 then
-                    local baseCost = d.purchaseBase or d.refPrice
-                    GameTooltip:AddDoubleLine(d.refLabel or "Break-Even:", ns.FormatMoney(d.refPrice), 1.0, 0.78, 0.35, 1, 1, 1)
+                local compareCost = d.secondaryVal or d.refPrice
+                if compareCost and compareCost > 0 then
+                    local baseCost = d.secondaryVal or d.purchaseBase or d.refPrice
+                    local refLbl = d.secondaryLabel and (d.secondaryLabel .. ":") or (d.refLabel or "Break-Even:")
+                    GameTooltip:AddDoubleLine(refLbl, ns.FormatMoney(compareCost), 1.0, 0.78, 0.35, 1, 1, 1)
                     if d.listingFee and d.listingFee > 0 then
                         GameTooltip:AddDoubleLine("Listing Fee:", ns.FormatMoney(-d.listingFee), 0.85, 0.65, 0.45, 1, 0.75, 0.55)
                     end
@@ -393,8 +405,9 @@ function ns.CreateGraphWidget(parent)
                     local diff = d.value - totalCost - ahCut
                     local pct = totalCost > 0 and ((diff / totalCost) * 100) or 0
                     local color = diff >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                    local profitLbl = d.secondaryLabel and "Craft Margin:" or "Net Profit:"
                     GameTooltip:AddDoubleLine(
-                        "Net Profit:",
+                        profitLbl,
                         string.format("%s (%+.1f%%)", ns.FormatMoney(diff, true), pct),
                         0.75, 0.8, 0.88,
                         color[1], color[2], color[3]
@@ -418,6 +431,7 @@ function ns.CreateGraphWidget(parent)
 
     function graph:Clear()
         for _, l in ipairs(self.lines) do l:Hide() end
+        for _, l in ipairs(self.secondaryLines) do l:Hide() end
         for _, s in ipairs(self.areaSlices) do s:Hide() end
         for _, d in ipairs(self.dots) do d:Hide() end
         for _, s in ipairs(self.refLineSegments) do s:Hide() end
@@ -456,21 +470,31 @@ function ns.CreateGraphWidget(parent)
         local plotH = plotTop - plotBottom
 
         local isPctMode = (meta.mode == "percent")
+        local secPts = meta.secondaryPoints
+        local hasSecCurve = (type(secPts) == "table" and #secPts >= 2)
         local hasRef = refPrice ~= nil and (refPrice > 0 or meta.allowZeroRef)
         if isPctMode then
             self.legendMarket:SetText("|cff3ddc84-- Cum. ROI|r   |cffffd100-- 0%|r   |cffffd100[·] Period|r   |cffcccccc· Trade|r")
+        elseif meta.secondaryLabel and (hasSecCurve or hasRef) then
+            self.legendMarket:SetText(string.format("|cff3ddc84-- Market|r   |cffffb84d-- %s|r   |cffcccccc· Scan|r", meta.secondaryLabel))
         elseif not hasRef then
             self.legendMarket:SetText("|cff4fd1c5-- Market|r   |cffcccccc· Scan|r")
         else
             self.legendMarket:SetText("|cff3ddc84-- Market|r   |cffffd100-- Break-Even|r   |cffcccccc· Scan|r")
         end
 
-        -- Determine Y bounds (include refPrice so break-even / 0% baseline is always visible)
+        -- Determine Y bounds (include refPrice & secondaryPoints so baselines and craft curves stay visible)
         local minY = math.huge
         local maxY = -math.huge
         for _, p in ipairs(points) do
             if p.value < minY then minY = p.value end
             if p.value > maxY then maxY = p.value end
+        end
+        if hasSecCurve then
+            for _, sp in ipairs(secPts) do
+                if sp.value < minY then minY = sp.value end
+                if sp.value > maxY then maxY = sp.value end
+            end
         end
         if hasRef then
             if refPrice < minY then minY = refPrice end
@@ -507,8 +531,8 @@ function ns.CreateGraphWidget(parent)
             yl:Show()
         end
 
-        -- Dashed break-even / 0% reference line
-        if hasRef then
+        -- Dashed break-even / 0% reference line (skipped when a full historical secondary curve is drawn)
+        if hasRef and not hasSecCurve then
             local refFrac = (refPrice - minY) / ySpan
             local refY = plotBottom + refFrac * plotH
             local segCount = #self.refLineSegments
@@ -591,6 +615,46 @@ function ns.CreateGraphWidget(parent)
             end
         end
 
+        -- Draw secondary historical curve (e.g. Watchlist Craft Cost) when 2+ snapshots exist
+        if hasSecCurve then
+            local secCoords = {}
+            local sn = #secPts
+            for i, sp in ipairs(secPts) do
+                local sxFrac
+                if tMax == tMin then
+                    sxFrac = (i - 1) / math.max(1, sn - 1)
+                else
+                    sxFrac = math.max(0, math.min(1, (sp.t - tMin) / tSpan))
+                end
+                local syFrac = (sp.value - minY) / ySpan
+                secCoords[i] = {
+                    x = plotLeft + sxFrac * plotW,
+                    y = plotBottom + syFrac * plotH,
+                }
+            end
+            for i = 1, sn - 1 do
+                local sline = AcquireSecondaryLine(i)
+                sline:SetColorTexture(1.0, 0.72, 0.25, 0.90)
+                sline:SetStartPoint("BOTTOMLEFT", secCoords[i].x, secCoords[i].y)
+                sline:SetEndPoint("BOTTOMLEFT", secCoords[i + 1].x, secCoords[i + 1].y)
+                sline:Show()
+            end
+        end
+
+        -- Helper: look up secondary curve value at timestamp `ts` (nearest prior point)
+        local function LookupSecondaryAt(ts)
+            if not hasSecCurve then return nil end
+            local val = secPts[1].value
+            for i = 1, #secPts do
+                if secPts[i].t <= ts then
+                    val = secPts[i].value
+                else
+                    break
+                end
+            end
+            return val
+        end
+
         -- Draw crisp stock price line segments
         for i = 1, n - 1 do
             local line = AcquireLine(i)
@@ -650,6 +714,8 @@ function ns.CreateGraphWidget(parent)
                     plotTop = plotTop,
                     refPrice = refPrice,
                     refLabel = meta.refLabel,
+                    secondaryVal = LookupSecondaryAt(coords[i].t),
+                    secondaryLabel = meta.secondaryLabel,
                     purchaseBase = meta.purchaseBase,
                     listingFee = meta.listingFee,
                     includeAHCut = meta.includeAHCut,

@@ -13,6 +13,8 @@ local sidebarMode = "active"     -- "active" | "watch" | "sold"
 local selectedSoldIndex = nil
 local rowPool = {}
 local ShowRecordSalePopup -- forward declaration
+local ShowRecipeEditorPopup -- forward declaration
+local recipePopup = nil
 
 local function StyleWindowFrame(frame)
     frame:SetBackdrop({
@@ -475,11 +477,34 @@ local function RefreshUI()
             row.nameText:SetText(w.name or ("Item #" .. tostring(w.itemID)))
             local curPrice = ns.GetWatchlistPrice(w)
             local scanCount = w.history and #w.history or 0
-            row.subText:SetText(string.format(
-                "|cff6ec6ff%s|r  |cff8b95a5(%d scans)|r",
-                curPrice and ns.FormatMoneyShort(curPrice) or "No scan",
-                scanCount
-            ))
+            local craftUnit, _, missingMats = nil, 0, 0
+            if w.trackMats and w.mats and #w.mats > 0 then
+                craftUnit, _, missingMats = ns.GetWatchlistCraftCost(w)
+            end
+            if w.trackMats and craftUnit and craftUnit > 0 and curPrice and curPrice > 0 then
+                local ahCut = ns.IsAHCutEnabled() and math.floor(curPrice * 0.05 + 0.5) or 0
+                local margin = curPrice - craftUnit - ahCut
+                local mPct = (margin / craftUnit) * 100
+                local mc = margin >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                row.subText:SetText(string.format(
+                    "|cff6ec6ff%s|r  %s%+.1f%% craft|r",
+                    ns.FormatMoneyShort(curPrice),
+                    mc,
+                    mPct
+                ))
+            elseif w.trackMats and craftUnit and craftUnit > 0 then
+                row.subText:SetText(string.format(
+                    "|cff6ec6ff%s|r  |cffffb84dCraft %s|r",
+                    curPrice and ns.FormatMoneyShort(curPrice) or "No scan",
+                    ns.FormatMoneyShort(craftUnit)
+                ))
+            else
+                row.subText:SetText(string.format(
+                    "|cff6ec6ff%s|r  |cff8b95a5(%d scans)|r",
+                    curPrice and ns.FormatMoneyShort(curPrice) or "No scan",
+                    scanCount
+                ))
+            end
 
             if selectedWatchItemID == w.itemID then
                 row:SetBackdropBorderColor(0.82, 0.67, 0.28, 0.95)
@@ -498,6 +523,23 @@ local function RefreshUI()
                 GameTooltip:ClearLines()
                 GameTooltip:AddLine((w.link or w.name or "Watchlist Item") .. " |cff6ec6ff(Watchlist)|r", 1, 1, 1)
                 GameTooltip:AddDoubleLine("Market Price:", curPrice and ns.FormatMoney(curPrice) or "No scan yet", 0.75, 0.8, 0.88, 1, 1, 1)
+                if w.trackMats then
+                    if craftUnit and craftUnit > 0 then
+                        GameTooltip:AddDoubleLine("Craft Cost (unit):", ns.FormatMoney(craftUnit), 1.0, 0.78, 0.35, 1, 1, 1)
+                        if curPrice and curPrice > 0 then
+                            local ahCut = ns.IsAHCutEnabled() and math.floor(curPrice * 0.05 + 0.5) or 0
+                            local margin = curPrice - craftUnit - ahCut
+                            local mPct = (margin / craftUnit) * 100
+                            local mc = margin >= 0 and { 0.25, 0.90, 0.55 } or { 0.95, 0.35, 0.35 }
+                            GameTooltip:AddDoubleLine("Craft Margin:", string.format("%s (%+.1f%%)", ns.FormatMoney(margin, true), mPct), 0.75, 0.8, 0.88, mc[1], mc[2], mc[3])
+                        end
+                        if missingMats > 0 then
+                            GameTooltip:AddLine(string.format("%d mat(s) missing scan data.", missingMats), 1.0, 0.65, 0.30)
+                        end
+                    else
+                        GameTooltip:AddLine("Track Mats enabled — click Recipe to import or add mats.", 1.0, 0.82, 0.35)
+                    end
+                end
                 GameTooltip:AddDoubleLine("Recorded Scans:", tostring(scanCount), 0.75, 0.8, 0.88, 0.85, 0.88, 0.92)
                 GameTooltip:AddLine("Does not affect Portfolio Wealth or P&L.", 0.55, 0.62, 0.72)
                 GameTooltip:Show()
@@ -597,6 +639,9 @@ local function RefreshUI()
 
     mainFrame.watchConvertBtn:Hide()
     mainFrame.watchRemoveBtn:Hide()
+    mainFrame.watchTrackMatsCheck:Hide()
+    mainFrame.watchTrackMatsLabel:Hide()
+    mainFrame.watchRecipeBtn:Hide()
 
     if sidebarMode == "watch" then
         mainFrame.editorPanel:Hide()
@@ -609,19 +654,68 @@ local function RefreshUI()
                 table.insert(points, { t = snap.t, value = snap.price })
             end
             points = ns.FilterPointsByTimeframe(points, activeTF)
-            mainFrame.graph:SetData(
-                string.format("%s — Watchlist Market Price", w.name or ("Item #" .. w.itemID)),
-                points,
-                nil,
-                {}
-            )
+
             local cur = ns.GetWatchlistPrice(w)
-            mainFrame.portfolioHint:SetText(string.format(
-                "Watchlist: %s  |  Current Scan: %s  |  %d scan point(s)",
-                w.name or ("Item #" .. w.itemID),
-                cur and ns.FormatMoney(cur) or "|cff888888No scan yet|r",
-                #(w.history or {})
-            ))
+            local matCount = w.mats and #w.mats or 0
+            local craftUnit, _, missingMats = nil, 0, 0
+            local graphRef = nil
+            local graphMeta = {}
+            local graphTitle = string.format("%s — Watchlist Market Price", w.name or ("Item #" .. w.itemID))
+
+            if w.trackMats then
+                craftUnit, _, missingMats = ns.GetWatchlistCraftCost(w)
+                local craftPts = {}
+                for _, snap in ipairs(w.craftHistory or {}) do
+                    table.insert(craftPts, { t = snap.t, value = snap.price })
+                end
+                craftPts = ns.FilterPointsByTimeframe(craftPts, activeTF)
+                if craftUnit and craftUnit > 0 then
+                    graphTitle = string.format("%s — Market Price vs. Craft Cost", w.name or ("Item #" .. w.itemID))
+                    graphRef = craftUnit
+                    graphMeta = {
+                        refLabel = "Craft Cost (unit):",
+                        secondaryLabel = "Craft Cost",
+                        secondaryPoints = (#craftPts >= 2) and craftPts or nil,
+                        includeAHCut = ns.IsAHCutEnabled(),
+                    }
+                end
+            end
+
+            mainFrame.graph:SetData(graphTitle, points, graphRef, graphMeta)
+
+            if w.trackMats and craftUnit and craftUnit > 0 then
+                local marginStr = ""
+                if cur and cur > 0 then
+                    local ahCut = ns.IsAHCutEnabled() and math.floor(cur * 0.05 + 0.5) or 0
+                    local margin = cur - craftUnit - ahCut
+                    local mPct = (margin / craftUnit) * 100
+                    local mc = margin >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                    marginStr = string.format("  |  Margin: %s%s (%+.1f%%)|r", mc, ns.FormatMoney(margin, true), mPct)
+                end
+                local missNote = (missingMats > 0) and string.format("  |cffffa54d(%d mat missing)|r", missingMats) or ""
+                mainFrame.portfolioHint:SetText(string.format(
+                    "Market: %s  |  Craft Cost: |cffffb84d%s|r%s%s",
+                    cur and ns.FormatMoney(cur) or "|cff888888No scan|r",
+                    ns.FormatMoney(craftUnit),
+                    marginStr,
+                    missNote
+                ))
+            else
+                mainFrame.portfolioHint:SetText(string.format(
+                    "Watchlist: %s  |  Current Scan: %s  |  %d scan point(s)",
+                    w.name or ("Item #" .. w.itemID),
+                    cur and ns.FormatMoney(cur) or "|cff888888No scan yet|r",
+                    #(w.history or {})
+                ))
+            end
+
+            mainFrame.watchTrackMatsCheck:SetChecked(w.trackMats == true)
+            mainFrame.watchTrackMatsCheck:Show()
+            mainFrame.watchTrackMatsLabel:Show()
+            if w.trackMats then
+                mainFrame.watchRecipeBtn:SetText(matCount > 0 and string.format("Recipe (%d)", matCount) or "Set Recipe")
+                mainFrame.watchRecipeBtn:Show()
+            end
             mainFrame.watchConvertBtn:Show()
             mainFrame.watchRemoveBtn:Show()
         else
@@ -778,6 +872,10 @@ local function RefreshUI()
         if not mainFrame.editFeeBox:HasFocus() then
             mainFrame.editFeeBox:SetText(ns.FormatMoneyInput(listingFee))
         end
+    end
+
+    if recipePopup and recipePopup:IsShown() and recipePopup.RefreshRows then
+        recipePopup.RefreshRows()
     end
 end
 
@@ -1298,8 +1396,40 @@ local function BuildMainFrame()
     end)
     f.deleteSoldBtn:Hide()
 
-    f.watchConvertBtn = CreateStyledButton(f, 118, 22, "+ Move to Active")
-    f.watchConvertBtn:SetPoint("TOP", f.portfolioHint, "BOTTOM", -54, -6)
+    f.watchTrackMatsCheck = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+    f.watchTrackMatsCheck:SetSize(22, 22)
+    f.watchTrackMatsCheck:SetPoint("TOP", f.portfolioHint, "BOTTOM", -186, -6)
+    AttachTooltip(f.watchTrackMatsCheck, "Track Crafting Mats", "Enable to track required crafting materials alongside this Watchlist item and compare Craft Cost vs. Market Price on the graph.")
+    f.watchTrackMatsCheck:SetScript("OnClick", function(self)
+        if not selectedWatchItemID then return end
+        local enabled = self:GetChecked() and true or false
+        ns.SetWatchlistTrackMats(selectedWatchItemID, enabled)
+        local profile = ns.GetProfile()
+        local w = profile.watchlist[selectedWatchItemID]
+        if enabled and w and (not w.mats or #w.mats == 0) then
+            ShowRecipeEditorPopup(selectedWatchItemID)
+        end
+    end)
+    f.watchTrackMatsCheck:Hide()
+
+    f.watchTrackMatsLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    f.watchTrackMatsLabel:SetPoint("LEFT", f.watchTrackMatsCheck, "RIGHT", 2, 0)
+    f.watchTrackMatsLabel:SetText("Track Mats")
+    f.watchTrackMatsLabel:Hide()
+
+    f.watchRecipeBtn = CreateStyledButton(f, 82, 22, "Set Recipe")
+    f.watchRecipeBtn:SetPoint("LEFT", f.watchTrackMatsLabel, "RIGHT", 8, 0)
+    f.watchRecipeBtn.label:SetTextColor(1.0, 0.82, 0.30)
+    AttachTooltip(f.watchRecipeBtn, "Edit Crafting Recipe", "Import materials from your open Profession window or add/remove mats manually.")
+    f.watchRecipeBtn:SetScript("OnClick", function()
+        if selectedWatchItemID then
+            ShowRecipeEditorPopup(selectedWatchItemID)
+        end
+    end)
+    f.watchRecipeBtn:Hide()
+
+    f.watchConvertBtn = CreateStyledButton(f, 114, 22, "+ Move to Active")
+    f.watchConvertBtn:SetPoint("LEFT", f.watchRecipeBtn, "RIGHT", 8, 0)
     f.watchConvertBtn.label:SetTextColor(0.24, 0.90, 0.56)
     AttachTooltip(f.watchConvertBtn, "Move to Active", "Creates a tracked investment lot at the current scan price and removes it from your Watchlist.")
     f.watchConvertBtn:SetScript("OnClick", function()
@@ -1319,7 +1449,7 @@ local function BuildMainFrame()
     end)
     f.watchConvertBtn:Hide()
 
-    f.watchRemoveBtn = CreateStyledButton(f, 94, 22, "Remove")
+    f.watchRemoveBtn = CreateStyledButton(f, 76, 22, "Remove")
     f.watchRemoveBtn:SetPoint("LEFT", f.watchConvertBtn, "RIGHT", 8, 0)
     f.watchRemoveBtn.label:SetTextColor(1.0, 0.45, 0.45)
     f.watchRemoveBtn:SetScript("OnClick", function()
@@ -1549,19 +1679,24 @@ local function BuildMainFrame()
         end
     end)
 
-    -- Allow Alt-clicking items from bags/chat to populate the Add Item box (avoids Shift-click stack split)
+    -- Allow Alt-clicking items from bags/chat to populate the Recipe popup (if open) or the Add Item box
     local function PopulateFromAltClick(link)
-        if not link or not f:IsShown() or not IsAltKeyDown() then
+        if not link or not IsAltKeyDown() or not link:find("|Hitem:") then
             return
         end
-        if link:find("|Hitem:") then
-            suppressSuggest = true
-            selectedSuggestID = ns.ExtractItemID(link)
-            selectedSuggestLink = link
-            addItemBox:SetText(link)
-            suppressSuggest = false
-            HideSuggestions()
+        if recipePopup and recipePopup:IsShown() and recipePopup.matInput then
+            recipePopup.matInput:SetText(link)
+            return
         end
+        if not f:IsShown() then
+            return
+        end
+        suppressSuggest = true
+        selectedSuggestID = ns.ExtractItemID(link)
+        selectedSuggestLink = link
+        addItemBox:SetText(link)
+        suppressSuggest = false
+        HideSuggestions()
     end
 
     if type(HandleModifiedItemClick) == "function" then
@@ -1593,6 +1728,7 @@ local function BuildMainFrame()
         if f.syncMenu then f.syncMenu:Hide() end
         if f.sortMenu then f.sortMenu:Hide() end
         if f.tfMenu then f.tfMenu:Hide() end
+        if recipePopup then recipePopup:Hide() end
     end)
     f:Hide()
 
@@ -1936,6 +2072,256 @@ ShowRecordSalePopup = function(lotKey)
     p.priceBox:SetText(ns.FormatMoneyInput(currentUnit))
     p.directCheck:SetChecked(false)
     p.UpdatePreview()
+    p:Show()
+end
+
+--------------------------------------------------------------------------------
+-- Watchlist Crafting Recipe / Mats Editor Popup
+--------------------------------------------------------------------------------
+
+local recipeTargetItemID = nil
+local recipeRowPool = {}
+
+local function BuildRecipePopup()
+    if recipePopup then
+        return recipePopup
+    end
+
+    local p = CreateFrame("Frame", "ForeverInvestRecipePopup", UIParent, "BackdropTemplate")
+    p:SetSize(446, 368)
+    p:SetPoint("CENTER")
+    p:SetMovable(true)
+    p:EnableMouse(true)
+    p:RegisterForDrag("LeftButton")
+    p:SetScript("OnDragStart", p.StartMoving)
+    p:SetScript("OnDragStop", p.StopMovingOrSizing)
+    p:SetFrameStrata("DIALOG")
+    StyleWindowFrame(p)
+
+    tinsert(UISpecialFrames, "ForeverInvestRecipePopup")
+
+    p.title = p:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    p.title:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -14)
+    p.title:SetPoint("RIGHT", p, "RIGHT", -36, 0)
+    p.title:SetJustifyH("LEFT")
+    p.title:SetWordWrap(false)
+
+    local closeBtn = CreateFrame("Button", nil, p, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", p, "TOPRIGHT", -4, -4)
+
+    -- Top toolbar: Import from Profession + Craft Yield
+    local importBtn = CreateStyledButton(p, 152, 22, "Import from Profession")
+    importBtn:SetPoint("TOPLEFT", p, "TOPLEFT", 16, -40)
+    importBtn.label:SetTextColor(1.0, 0.82, 0.30)
+    AttachTooltip(importBtn, "Import from Profession", "Auto-fills reagents and craft yield from your currently open Profession / TradeSkill window.")
+    importBtn:SetScript("OnClick", function()
+        if not recipeTargetItemID then return end
+        local ok, countOrErr, yieldQty = ns.ImportRecipeFromTradeSkill(recipeTargetItemID)
+        if ok then
+            print(string.format("|cff4fd1c5[ForeverInvest]|r Imported %d reagent(s) (yield x%d) from Profession window.", countOrErr, yieldQty or 1))
+            p.RefreshRows()
+        else
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(countOrErr))
+        end
+    end)
+
+    local yieldLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    yieldLbl:SetPoint("LEFT", importBtn, "RIGHT", 16, 0)
+    yieldLbl:SetText("Craft Yield:")
+
+    p.yieldBox = CreateStyledEditBox(p, 44, 22, "1")
+    p.yieldBox:SetPoint("LEFT", yieldLbl, "RIGHT", 6, 0)
+    p.yieldBox:SetScript("OnEnterPressed", function(self)
+        if recipeTargetItemID then
+            ns.SetWatchlistCraftYield(recipeTargetItemID, tonumber(self:GetText()) or 1)
+            p.RefreshRows()
+        end
+        self:ClearFocus()
+    end)
+    p.yieldBox:SetScript("OnEditFocusLost", function(self)
+        if recipeTargetItemID then
+            ns.SetWatchlistCraftYield(recipeTargetItemID, tonumber(self:GetText()) or 1)
+            p.RefreshRows()
+        end
+    end)
+
+    -- Scrollable mats list
+    local listFrame = CreateFrame("Frame", nil, p, "BackdropTemplate")
+    listFrame:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -70)
+    listFrame:SetPoint("TOPRIGHT", p, "TOPRIGHT", -14, -70)
+    listFrame:SetHeight(196)
+    StyleInsetFrame(listFrame)
+
+    local scroll = CreateFrame("ScrollFrame", nil, listFrame, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", listFrame, "TOPLEFT", 6, -6)
+    scroll:SetPoint("BOTTOMRIGHT", listFrame, "BOTTOMRIGHT", -26, 6)
+
+    p.scrollChild = CreateFrame("Frame", nil, scroll)
+    p.scrollChild:SetSize(386, 1)
+    scroll:SetScrollChild(p.scrollChild)
+
+    p.emptyLbl = listFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    p.emptyLbl:SetPoint("CENTER", listFrame, "CENTER", 0, 0)
+    p.emptyLbl:SetText("No mats yet. Click 'Import from Profession' or add mats below.")
+
+    -- Summary line
+    p.summaryText = p:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    p.summaryText:SetPoint("TOPLEFT", listFrame, "BOTTOMLEFT", 4, -8)
+    p.summaryText:SetPoint("TOPRIGHT", listFrame, "BOTTOMRIGHT", -4, -8)
+    p.summaryText:SetJustifyH("LEFT")
+
+    -- Bottom manual Add Mat bar
+    local addMatLbl = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    addMatLbl:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 16, 46)
+    addMatLbl:SetText("Add Mat (Alt-click, name, or ID):")
+
+    p.matInput = CreateStyledEditBox(p, 224, 22, "Alt-click mat, name, or ID")
+    p.matInput:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 16, 16)
+
+    p.matQty = CreateStyledEditBox(p, 46, 22, "Qty")
+    p.matQty:SetPoint("LEFT", p.matInput, "RIGHT", 8, 0)
+    p.matQty:SetText("1")
+
+    local function SubmitAddMat()
+        if not recipeTargetItemID then return end
+        local raw = p.matInput:GetText()
+        local matID, matLink = ns.ResolveItemInput(raw)
+        if not matID then
+            print("|cfff05c5c[ForeverInvest]|r Material not found. Alt-click a mat, enter its name, or enter its Item ID.")
+            return
+        end
+        local qty = math.max(1, math.floor(tonumber(p.matQty:GetText()) or 1))
+        local ok, err = ns.AddWatchlistMat(recipeTargetItemID, matID, qty, matLink)
+        if ok then
+            p.matInput:SetText("")
+            p.matQty:SetText("1")
+            p.RefreshRows()
+        else
+            print("|cfff05c5c[ForeverInvest]|r " .. tostring(err))
+        end
+    end
+
+    p.matInput:SetScript("OnEnterPressed", SubmitAddMat)
+    p.matQty:SetScript("OnEnterPressed", SubmitAddMat)
+
+    local addMatBtn = CreateStyledButton(p, 74, 22, "+ Add Mat")
+    addMatBtn:SetPoint("LEFT", p.matQty, "RIGHT", 8, 0)
+    addMatBtn.label:SetTextColor(0.24, 0.90, 0.56)
+    addMatBtn:SetScript("OnClick", SubmitAddMat)
+
+    local doneBtn = CreateStyledButton(p, 54, 22, "Done")
+    doneBtn:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -14, 16)
+    doneBtn:SetScript("OnClick", function() p:Hide() end)
+
+    function p.RefreshRows()
+        if not recipeTargetItemID then return end
+        local profile = ns.GetProfile()
+        local w = profile.watchlist[recipeTargetItemID]
+        if not w then
+            p:Hide()
+            return
+        end
+
+        p.title:SetText("|cffffd100Crafting Mats|r — " .. (w.name or ("Item #" .. w.itemID)))
+        p.yieldBox:SetText(tostring(w.craftYield or 1))
+
+        for _, row in ipairs(recipeRowPool) do
+            row:Hide()
+        end
+
+        local craftUnit, totalMatCost, missingMats, breakdown = ns.GetWatchlistCraftCost(w)
+        if #breakdown == 0 then
+            p.emptyLbl:Show()
+        else
+            p.emptyLbl:Hide()
+        end
+
+        local rowH = 30
+        for idx, b in ipairs(breakdown) do
+            local row = recipeRowPool[idx]
+            if not row then
+                row = CreateFrame("Frame", nil, p.scrollChild, "BackdropTemplate")
+                row:SetHeight(rowH - 4)
+                StyleBackdrop(row, 0.10, 0.12, 0.17, 1, 0.20, 0.24, 0.32)
+
+                row.icon = row:CreateTexture(nil, "ARTWORK")
+                row.icon:SetSize(20, 20)
+                row.icon:SetPoint("LEFT", row, "LEFT", 5, 0)
+
+                row.delBtn = CreateStyledButton(row, 22, 18, "X")
+                row.delBtn:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+                row.delBtn.label:SetTextColor(1.0, 0.45, 0.45)
+
+                row.costText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                row.costText:SetPoint("RIGHT", row.delBtn, "LEFT", -8, 0)
+                row.costText:SetJustifyH("RIGHT")
+
+                row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+                row.nameText:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+                row.nameText:SetPoint("RIGHT", row.costText, "LEFT", -8, 0)
+                row.nameText:SetJustifyH("LEFT")
+                row.nameText:SetWordWrap(false)
+
+                recipeRowPool[idx] = row
+            end
+
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", p.scrollChild, "TOPLEFT", 0, -((idx - 1) * rowH))
+            row:SetPoint("TOPRIGHT", p.scrollChild, "TOPRIGHT", -2, -((idx - 1) * rowH))
+
+            row.icon:SetTexture(b.icon or 134400)
+            row.nameText:SetText(string.format("%s |cff8b95a5x%d|r", b.link or b.name, b.qty))
+            if b.lineCost then
+                row.costText:SetText(string.format("%s |cff8b95a5(%s ea)|r", ns.FormatMoneyShort(b.lineCost), ns.FormatMoneyShort(b.unitPrice)))
+            else
+                row.costText:SetText("|cffffa54dNo scan|r")
+            end
+
+            local matID = b.itemID
+            row.delBtn:SetScript("OnClick", function()
+                ns.RemoveWatchlistMat(recipeTargetItemID, matID)
+                p.RefreshRows()
+            end)
+            row:Show()
+        end
+
+        p.scrollChild:SetHeight(math.max(1, #breakdown * rowH))
+
+        local cur = ns.GetWatchlistPrice(w)
+        if craftUnit and craftUnit > 0 then
+            local marginPart = ""
+            if cur and cur > 0 then
+                local ahCut = ns.IsAHCutEnabled() and math.floor(cur * 0.05 + 0.5) or 0
+                local margin = cur - craftUnit - ahCut
+                local mPct = (margin / craftUnit) * 100
+                local mc = margin >= 0 and "|cff3ddc84" or "|cfff05c5c"
+                marginPart = string.format("   |   Margin: %s%s (%+.1f%%)|r", mc, ns.FormatMoney(margin, true), mPct)
+            end
+            local missPart = (missingMats > 0) and string.format("  |cffffa54d(%d missing)|r", missingMats) or ""
+            p.summaryText:SetText(string.format(
+                "Craft Cost/Unit: |cffffb84d%s|r%s%s",
+                ns.FormatMoney(craftUnit),
+                marginPart,
+                missPart
+            ))
+        else
+            p.summaryText:SetText("|cff8b95a5Add mats and run /fi scan w to calculate crafting cost.|r")
+        end
+    end
+
+    p:Hide()
+    recipePopup = p
+    return p
+end
+
+ShowRecipeEditorPopup = function(watchItemID)
+    local profile = ns.GetProfile()
+    if not (watchItemID and profile.watchlist[watchItemID]) then return end
+    local p = BuildRecipePopup()
+    recipeTargetItemID = watchItemID
+    p.matInput:SetText("")
+    p.matQty:SetText("1")
+    p.RefreshRows()
     p:Show()
 end
 
